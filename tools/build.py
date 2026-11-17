@@ -63,6 +63,9 @@ def validate_settings(fields):
             valid = isinstance(default, bool)
         elif kind == "string":
             valid = isinstance(default, str) and len(default) <= 512
+        elif kind == "secret":
+            # Only the optional standalone server token; Kiosk masks it and the default must be empty.
+            valid = key == "serverToken" and default == ""
         elif kind == "select":
             options = field.get("options")
             valid = (isinstance(options, list) and 1 <= len(options) <= 32
@@ -97,7 +100,7 @@ def manifest(path):
     assert set(data["capabilities"]) == {"overlay", "host.read", "host.control", "ha"}
     assert {item["id"] for item in data["commands"]} == {"toggle"}
     validate_settings(data["settings"])
-    assert [item["key"] for item in data["settings"]] == ["addon", "defaultPlayer", "idleRevertSeconds", "duckPercent", "preventScreensaverWhilePlaying", "hardwareGroupVolume", "receiverEnabled", "receiverName", "receiverEndpoint", "receiverServer", "playerMode", "localPlayer"]
+    assert [item["key"] for item in data["settings"]] == ["addon", "serverUrl", "serverToken", "defaultPlayer", "idleRevertSeconds", "duckPercent", "preventScreensaverWhilePlaying", "hardwareGroupVolume", "receiverEnabled", "receiverName", "receiverEndpoint", "receiverServer", "playerMode", "localPlayer"]
     return data
 
 

@@ -14,12 +14,20 @@ final class IngressAccess {
         final URI origin, base;
         final String userId, addon;
         final long createdAt=System.nanoTime();
+        /** Request header carrying the credential: "Cookie" for HA Ingress, "Authorization" for a standalone server. */
+        final String authHeader;
         // Credential: memory only; never render, persist, or log this field.
-        final String cookie;
+        final String authValue;
         Session(URI origin, URI base, String userId, String addon, String session) {
             this.origin = origin; this.base = base; this.userId = userId; this.addon = addon;
-            this.cookie = "ingress_session=" + IngressPolicy.session(session);
+            this.authHeader = "Cookie"; this.authValue = "ingress_session=" + IngressPolicy.session(session);
         }
+        /** Direct standalone server: no HA origin or Ingress; the MA token is sent as a bearer header. */
+        Session(StandaloneServer.Config server) {
+            this.origin = server.base; this.base = server.base; this.userId = server.identity; this.addon = StandaloneServer.SLUG;
+            this.authHeader = "Authorization"; this.authValue = "Bearer " + server.token;
+        }
+        boolean standalone() { return StandaloneServer.SLUG.equals(addon); }
     }
 
     private final PluginHost host;
@@ -30,6 +38,7 @@ final class IngressAccess {
     void ensure(String addon, BooleanSupplier current, Consumer<Session> success, Consumer<String> failure) {
         if(!current.getAsBoolean())return;
         try{IngressPolicy.addon(addon);}catch(IllegalArgumentException ignored){failure.accept("Music Assistant app is not selected. Resolve the connection in Setup before opening Now Playing.");return;}
+        if(StandaloneServer.selected(addon)){standalone(current,success,failure);return;}
         call("getDashboardState", Collections.emptyMap(), false, current, state -> {
             final URI origin;
             try { origin = IngressPolicy.origin(text(state, "homeAssistantUrl")); }
@@ -38,6 +47,7 @@ final class IngressAccess {
                 String id = text(user, "id");
                 if (id.isEmpty()) { failure.accept("Home Assistant identity is unavailable."); return; }
                 Session old = cached;
+                if (old != null && old.standalone()) { clear(); old = null; }
                 if (old != null) {
                     if (!old.origin.equals(origin) || !old.userId.equals(id) || !old.addon.equals(addon)) {
                         clear(); failure.accept("Home Assistant identity or server changed. Reopen the browser."); return;
@@ -66,6 +76,18 @@ final class IngressAccess {
                 }, failure);
             }, failure);
         }, failure);
+    }
+
+    private void standalone(BooleanSupplier current, Consumer<Session> success, Consumer<String> failure) {
+        StandaloneServer.Config server = StandaloneServer.current();
+        if (server == null) { clear(); failure.accept("The standalone Music Assistant server is not configured. Enter its URL and token in Plugin preferences."); return; }
+        Session old = cached;
+        // Reuse the exact session while the URL and token are unchanged, so identity checks that compare
+        // sessions keep working. A changed URL or token always produces a new session.
+        if (old == null || !old.standalone() || !old.base.equals(server.base) || !old.userId.equals(server.identity)) {
+            old = new Session(server); cached = old;
+        }
+        deliver(old, current, success, failure);
     }
 
     private void ha(Map<String, Object> message, BooleanSupplier current, Consumer<Map<?, ?>> success, Consumer<String> failure) {

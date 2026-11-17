@@ -34,14 +34,23 @@ final class DiscoveryAccess {
         }, fail), fail), fail);
     }
     void addons(BooleanSupplier current, Consumer<List<DiscoveryPolicy.Choice>> done, Consumer<String> fail) {
+        StandaloneServer.Config standalone = StandaloneServer.current();
         Map<String, Object> message = new HashMap<>(); message.put("type", "get_panels");
-        ha(message, current, data -> done.accept(DiscoveryPolicy.panels(data)), fail);
+        if (standalone == null) { ha(message, current, data -> done.accept(DiscoveryPolicy.panels(data)), fail); return; }
+        // A configured standalone server is always offered; HA app panels are added when HA lists any.
+        ha(message, current, data -> done.accept(DiscoveryPolicy.withStandalone(standalone, DiscoveryPolicy.panels(data))),
+            ignored -> done.accept(DiscoveryPolicy.withStandalone(standalone, Collections.emptyList())));
     }
     void resolveAddon(String configured, BooleanSupplier current, Consumer<String> done, Consumer<String> fail) {
+        if (StandaloneServer.selected(configured) && StandaloneServer.current() == null) {
+            fail.accept("The standalone Music Assistant server is not configured. Enter its URL and token in Plugin preferences."); return;
+        }
         if (!configured.isEmpty()) {
             try { done.accept(IngressPolicy.addon(configured)); } catch (IllegalArgumentException error) { fail.accept(error.getMessage()); }
             return;
         }
+        // An explicitly configured standalone server wins over HA app discovery when no server is chosen.
+        if (StandaloneServer.current() != null) { done.accept(StandaloneServer.SLUG); return; }
         addons(current, choices -> {
             if (choices.size() == 1) done.accept(choices.get(0).id);
             else fail.accept(choices.isEmpty() ? "No accessible MA sidebar app was found. Choose the saved MA app slug in Setup; administrator access is not required."

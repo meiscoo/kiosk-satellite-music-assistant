@@ -259,6 +259,14 @@ public final class MusicAssistantPlugin implements KioskPlugin, BrowserView.Acti
         monitorApi.cancel();if(monitorAccess!=null)monitorAccess.clear();
         stopRevertMonitor();
         if (nowPlayingController != null) { nowPlayingController.dismiss(); nowPlayingController = null; }
+        boolean serverChanged;
+        try { serverChanged = StandaloneServer.configure(settings.get("serverUrl"), settings.get("serverToken")); }
+        catch (IllegalArgumentException error) {
+            // Keep any HA app connection usable; the standalone choice stays unavailable until corrected.
+            serverChanged = StandaloneServer.configure(null, null);
+            status(error.getMessage(), true);
+        }
+        if (serverChanged) { access.clear(); if (monitorAccess != null) monitorAccess.clear(); }
         String next = String.valueOf(settings.containsKey("addon") ? settings.get("addon") : "").trim();
         if (!next.isEmpty()) IngressPolicy.addon(next);
         if (setupController != null) setupController.cancel();
