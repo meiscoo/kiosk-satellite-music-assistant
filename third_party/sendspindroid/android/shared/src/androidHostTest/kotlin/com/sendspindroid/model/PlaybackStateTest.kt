@@ -119,6 +119,26 @@ class PlaybackStateTest {
         assertEquals(PlaybackStateType.PAUSED, PlaybackStateType.fromString("Paused"))
     }
 
+    // --- withConnectionEnded ---
+
+    @Test
+    fun withConnectionEnded_keepsTheDeviceVolume() {
+        val state = PlaybackState(volume = 26)
+        assertEquals(26, state.withConnectionEnded().volume)
+    }
+
+    @Test
+    fun withConnectionEnded_clearsWhatTheServerSupplied() {
+        val state = PlaybackState(
+            groupId = "g1", groupName = "Kitchen", playbackState = PlaybackStateType.PLAYING,
+            title = "Song", artist = "Artist", album = "Album", artworkUrl = "https://art.jpg",
+            albumArtist = "Various Artists", year = 1999, track = 7,
+            durationMs = 180000, positionMs = 5000, positionUpdatedAt = 10_000L,
+            volume = 26, muted = true
+        )
+        assertEquals(PlaybackState(volume = 26), state.withConnectionEnded())
+    }
+
     // --- withMetadata ---
 
     @Test
@@ -162,6 +182,64 @@ class PlaybackStateTest {
         assertNull(updated.album)
     }
 
+    @Test
+    fun withMetadata_trackWithoutAlbumArtOrDuration_doesNotInheritThePreviousTracks() {
+        // What server/state delivers for a track that has only a title: the
+        // absent fields arrive as "" and 0, and none of the last track's
+        // values may survive.
+        val state = PlaybackState(
+            title = "Old Song", artist = "Old Artist", album = "Old Album",
+            artworkUrl = "https://old.jpg", durationMs = 180000
+        )
+        val updated = state.withMetadata(
+            title = "Radio Stream", artist = "", album = "", artworkUrl = "",
+            durationMs = 0, positionMs = 0
+        )
+        assertEquals("Radio Stream", updated.title)
+        assertNull(updated.artist)
+        assertNull(updated.album)
+        assertNull(updated.artworkUrl)
+        assertEquals(0L, updated.durationMs)
+    }
+
+    @Test
+    fun withMetadata_carriesAlbumArtistYearAndTrack() {
+        val updated = PlaybackState().withMetadata(
+            title = "Bohemian Rhapsody", artist = "Queen", album = "Now 44", artworkUrl = "",
+            durationMs = 354000, positionMs = 0,
+            albumArtist = "Various Artists", year = 1999, track = 7
+        )
+        assertEquals("Various Artists", updated.albumArtist)
+        assertEquals(1999, updated.year)
+        assertEquals(7, updated.track)
+    }
+
+    @Test
+    fun withMetadata_trackWithoutAlbumArtistYearOrTrack_doesNotInheritThePreviousTracks() {
+        // messaging.md, server/state: "Every message MUST carry the full state
+        // of each role object it includes", so a track that comes without
+        // them has none.
+        val state = PlaybackState(
+            title = "Old Song", albumArtist = "Various Artists", year = 1999, track = 7
+        )
+        val updated = state.withMetadata(
+            title = "Radio Stream", artist = "", album = "", artworkUrl = "",
+            durationMs = 0, positionMs = 0
+        )
+        assertNull(updated.albumArtist)
+        assertNull(updated.year)
+        assertNull(updated.track)
+    }
+
+    @Test
+    fun withMetadata_emptyAlbumArtist_isNull() {
+        val updated = PlaybackState(albumArtist = "Various Artists").withMetadata(
+            title = "Song", artist = "", album = "", artworkUrl = "",
+            durationMs = 0, positionMs = 0, albumArtist = ""
+        )
+        assertNull(updated.albumArtist)
+    }
+
     // --- withClearedMetadata ---
 
     @Test
@@ -182,6 +260,16 @@ class PlaybackStateTest {
         assertEquals("group1", cleared.groupId)
     }
 
+    @Test
+    fun withClearedMetadata_clearsAlbumArtistYearAndTrack() {
+        val state = PlaybackState(albumArtist = "Various Artists", year = 1999, track = 7)
+        val cleared = state.withClearedMetadata()
+
+        assertNull(cleared.albumArtist)
+        assertNull(cleared.year)
+        assertNull(cleared.track)
+    }
+
     // --- withGroupUpdate ---
 
     @Test
@@ -195,6 +283,17 @@ class PlaybackStateTest {
         assertEquals("Song", updated.title)
     }
 
+    // The server sends the track's server/state before the first group/update
+    // and does not repeat it, so joining a group must not drop the progress.
+    @Test
+    fun withGroupUpdate_firstGroup_keepsTrackProgress() {
+        val state = PlaybackState(title = "Song", durationMs = 160_000, positionMs = 93_290)
+        val updated = state.withGroupUpdate("g1", "Living Room", PlaybackStateType.PLAYING)
+
+        assertEquals(160_000L, updated.durationMs)
+        assertEquals(93_290L, updated.positionMs)
+    }
+
     // --- interpolatedPositionMs ---
 
     @Test
@@ -203,7 +302,9 @@ class PlaybackStateTest {
             playbackState = PlaybackStateType.PAUSED,
             positionMs = 5000,
             positionUpdatedAt = 8_000L,
-            durationMs = 180000
+            durationMs = 180000,
+            // The server reports a pause as playback_speed 0.
+            playbackSpeed = 0
         )
         assertEquals(5000L, state.interpolatedPositionMs)
     }
@@ -244,43 +345,31 @@ class PlaybackStateTest {
     }
 
     @Test
-    fun withMetadata_zeroPosition_doesNotStampPositionUpdatedAt() {
-        // Simulates initial metadata for a new track: positionMs=0 should not
-        // stamp positionUpdatedAt, preventing phantom progress in interpolation.
-        val state = PlaybackState(positionUpdatedAt = 0L)
+    fun withMetadata_zeroPosition_stampsPositionUpdatedAt() {
+        // A new track starts at 0. Keeping the previous track's stamp made the
+        // display count on from that track's elapsed time.
+        val state = PlaybackState(positionMs = 95_000L, positionUpdatedAt = 5_000L)
         val updated = state.withMetadata(
             title = "New Track", artist = null, album = null, artworkUrl = null,
             durationMs = 180000, positionMs = 0
         )
-        assertEquals(0L, updated.positionUpdatedAt)
+        assertEquals(10_000L, updated.positionUpdatedAt)
     }
 
     @Test
-    fun withMetadata_zeroPosition_preservesExistingTimestamp() {
-        // If there was a previous valid timestamp, zero position preserves it
-        val state = PlaybackState(positionUpdatedAt = 5_000L)
-        val updated = state.withMetadata(
-            title = null, artist = null, album = null, artworkUrl = null,
-            durationMs = 0, positionMs = 0
+    fun interpolatedPositionMs_newTrackAtZero_startsFromZero() {
+        // 5 s into the previous track's last position update when the next
+        // track's metadata arrives with position 0.
+        val playing = PlaybackState(
+            playbackState = PlaybackStateType.PLAYING,
+            positionMs = 95_000L, positionUpdatedAt = 5_000L, durationMs = 180000
         )
-        assertEquals(5_000L, updated.positionUpdatedAt)
-    }
 
-    @Test
-    fun interpolatedPositionMs_zeroPositionAfterClear_returnsZero() {
-        // After withClearedMetadata (positionUpdatedAt=0), a metadata update
-        // with positionMs=0 should keep interpolation at 0, not count up.
-        val cleared = PlaybackState(
-            playbackState = PlaybackStateType.PLAYING
-        ).withClearedMetadata()
-
-        val updated = cleared.withMetadata(
+        val updated = playing.withMetadata(
             title = "New Track", artist = null, album = null, artworkUrl = null,
             durationMs = 180000, positionMs = 0
         )
 
-        // positionUpdatedAt should be 0, so interpolation returns raw positionMs
-        assertEquals(0L, updated.positionUpdatedAt)
         assertEquals(0L, updated.interpolatedPositionMs)
     }
 }

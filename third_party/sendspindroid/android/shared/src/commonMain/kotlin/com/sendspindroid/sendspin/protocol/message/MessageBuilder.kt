@@ -2,9 +2,7 @@ package com.sendspindroid.sendspin.protocol.message
 
 import com.sendspindroid.sendspin.crypto.Base64Url
 import com.sendspindroid.sendspin.protocol.GoodbyeReason
-import com.sendspindroid.sendspin.protocol.management.ManagementResultCode
 import com.sendspindroid.sendspin.protocol.SendSpinProtocol
-import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.buildJsonArray
 import kotlinx.serialization.json.buildJsonObject
 import kotlinx.serialization.json.put
@@ -12,19 +10,16 @@ import kotlin.math.roundToInt
 
 object MessageBuilder {
 
-    /** `trust_level` values (README.md#definitions). Ordered none < user. */
-    const val TRUST_NONE = "none"
-    const val TRUST_USER = "user"
-
     /**
-     * A `supported_pair_methods` entry.
+     * A `supported_pair_methods` entry: the method identifier is the key, and
+     * the rest is its pair-method descriptor (pairing.md).
      *
-     * "Every client implements at least the Pairing PSK method." The PIN methods
-     * are optional for clients and are deferred to item 4.4 (#220).
+     * "Every client offers at least the Pairing PSK method, and at most one
+     * pairing-code method may be listed."
      */
     data class PairMethodDescriptor(
         val wireName: String,
-        val locations: List<String>,
+        val locations: List<String> = emptyList(),
         val outChannels: List<String> = emptyList(),
         val formats: List<String> = emptyList(),
     ) {
@@ -32,24 +27,23 @@ object MessageBuilder {
             /**
              * `locations: ["device"]` because this client generates its own
              * Pairing PSK from a CSPRNG and shows the resulting token on screen,
-             * which is what "printed on the device" describes. Item 0.3 (#191)
-             * confirmed Music Assistant renders that hint accurately.
+             * which is what "printed on the device" describes.
              */
-            val PAIRING_PSK = PairMethodDescriptor("pairing_psk", listOf("device"))
+            val PAIRING_PSK = PairMethodDescriptor("pairing_psk", locations = listOf("device"))
 
             /**
-             * `out_channels: ["display"]`, `formats: ["digits"]`. Never
-             * `speaker` -- accepting that channel would oblige this client to
-             * accept a server-supplied digit audio pack (ten clips, each with
-             * decode and size validation) for a device that already has a
-             * screen. "At most one" pairing-code method may be offered, so
-             * advertising this one permanently forecloses `static_pairing_code`.
+             * `out_channels: ["display"]`, `formats: ["digits", "qr_code"]`.
+             * The code is shown on screen, never spoken. "Clients whose
+             * display can render a QR code should also offer the `qr_code`
+             * emission format" (pairing.md, "Methods"), and every form factor
+             * draws one. A `dynamic_pairing_code` descriptor has no
+             * `locations`. "At most one" pairing-code method may be offered,
+             * so advertising this one forecloses `static_pairing_code`.
              */
             val DYNAMIC_PAIRING_CODE = PairMethodDescriptor(
                 wireName = "dynamic_pairing_code",
-                locations = listOf("device"),
                 outChannels = listOf("display"),
-                formats = listOf("digits"),
+                formats = listOf("digits", "qr_code"),
             )
         }
     }
@@ -64,40 +58,37 @@ object MessageBuilder {
     /**
      * Build `client/hello`.
      *
-     * @param clientId legacy dialect only. `client_id` and `version` moved to
-     *   `client/init` when encryption landed, and `messaging.md#communication`
-     *   forbids sending fields the spec does not define for a message - so on
-     *   an encrypted session this must be null and both fields are omitted.
-     * @param trustLevel `'user'` when a pairing record exists for this server,
-     *   `'none'` otherwise. Required.
+     * `client_id` and `version` live in `client/init`, and the role
+     * configuration a client may change during the connection (player
+     * commands, artwork channels) lives in `client/state`, so neither appears
+     * here: `messaging.md#communication` forbids sending fields the spec does
+     * not define for a message.
+     *
      * @param unpairedAccessEnabled whether this client admits a server with no
      *   pairing record. This is what decides whether an unpaired connection can
-     *   ever carry playback: the spec permits `['playback']` on a Sentinel-keyed
+     *   ever carry playback: the spec permits `'playback'` on an unpaired
      *   session "only when the client has unpaired access enabled", so omitting
      *   it leaves the server no choice but empty activities.
+     * @param colorRole whether to list `color@v1`. It is not tied to
+     *   [lowMemoryMode]: the role costs a few hundred bytes of JSON a track.
+     *   It has no support object, which messaging.md defines only for the
+     *   player, source and visualizer roles.
      */
     fun buildClientHello(
-        clientId: String?,
         deviceName: String,
         bufferCapacity: Int,
         manufacturer: String,
         supportedFormats: List<FormatEntry>,
         lowMemoryMode: Boolean = false,
         softwareVersion: String = "unknown",
-        trustLevel: String = TRUST_NONE,
         unpairedAccessEnabled: Boolean = true,
         supportedPairMethods: List<PairMethodDescriptor> = listOf(PairMethodDescriptor.PAIRING_PSK),
+        colorRole: Boolean = true,
     ): String {
         val message = buildJsonObject {
             put("type", SendSpinProtocol.MessageType.CLIENT_HELLO)
             put("payload", buildJsonObject {
-                // Legacy-only. On an encrypted session these live in client/init.
-                if (clientId != null) {
-                    put("client_id", clientId)
-                    put("version", SendSpinProtocol.VERSION)
-                }
-                put("name", deviceName)
-                put("trust_level", trustLevel)
+                put("name", deviceName.truncateUtf8(MAX_NAME_UTF8_BYTES))
                 put("supported_roles", buildJsonArray {
                     add(kotlinx.serialization.json.JsonPrimitive(SendSpinProtocol.Roles.PLAYER))
                     add(kotlinx.serialization.json.JsonPrimitive(SendSpinProtocol.Roles.CONTROLLER))
@@ -105,68 +96,38 @@ object MessageBuilder {
                     if (!lowMemoryMode) {
                         add(kotlinx.serialization.json.JsonPrimitive(SendSpinProtocol.Roles.ARTWORK))
                     }
+                    if (colorRole) {
+                        add(kotlinx.serialization.json.JsonPrimitive(SendSpinProtocol.Roles.COLOR))
+                    }
                 })
                 put("device_info", buildJsonObject {
                     // This vendored receiver belongs to an app; MA uses this generic category
-                    // for account-bound app enrollment. Keep the actual manufacturer below.
+                    // (is_web_player) for account-bound app enrollment via sendspin/pair_web_player.
+                    // Keep the actual manufacturer below.
                     put("product_name", "Mobile Application")
-                    put("manufacturer", manufacturer)
-                    put("software_version", softwareVersion)
+                    put("manufacturer", manufacturer.truncateUtf8(MAX_NAME_UTF8_BYTES))
+                    put("software_version", softwareVersion.truncateUtf8(MAX_NAME_UTF8_BYTES))
                 })
                 put("player@v1_support", buildJsonObject {
                     put("supported_formats", buildJsonArray {
-                        for (fmt in supportedFormats) {
-                            add(buildJsonObject {
-                                put("codec", fmt.codec)
-                                put("sample_rate", fmt.sampleRate)
-                                put("channels", fmt.channels)
-                                put("bit_depth", fmt.bitDepth)
-                            })
-                        }
+                        for (fmt in supportedFormats) add(formatObject(fmt))
                     })
                     put("buffer_capacity", bufferCapacity)
-                    put("supported_commands", buildJsonArray {
-                        add(kotlinx.serialization.json.JsonPrimitive("volume"))
-                        add(kotlinx.serialization.json.JsonPrimitive("mute"))
-                    })
                 })
-                if (!lowMemoryMode) {
-                    put("artwork@v1_support", buildJsonObject {
-                        put("channels", buildJsonArray {
-                            add(buildJsonObject {
-                                put("source", "album")
-                                put("format", "jpeg")
-                                put("media_width", SendSpinProtocol.Artwork.REQUEST_SIZE)
-                                put("media_height", SendSpinProtocol.Artwork.REQUEST_SIZE)
-                            })
-                        })
-                    })
-                }
                 // Both required by messaging.md#client--server-clienthello.
-                put("supported_pair_methods", buildJsonArray {
+                // An object keyed by method identifier; each descriptor carries
+                // only the keys its method defines.
+                put("supported_pair_methods", buildJsonObject {
                     for (method in supportedPairMethods) {
-                        add(buildJsonObject {
-                            put("method", method.wireName)
-                            put("locations", buildJsonArray {
-                                for (location in method.locations) {
-                                    add(kotlinx.serialization.json.JsonPrimitive(location))
-                                }
-                            })
-                            // Omitted rather than sent empty, so PAIRING_PSK's
-                            // wire shape is unchanged.
+                        put(method.wireName, buildJsonObject {
+                            if (method.locations.isNotEmpty()) {
+                                put("locations", stringArray(method.locations))
+                            }
                             if (method.outChannels.isNotEmpty()) {
-                                put("out_channels", buildJsonArray {
-                                    for (channel in method.outChannels) {
-                                        add(kotlinx.serialization.json.JsonPrimitive(channel))
-                                    }
-                                })
+                                put("out_channels", stringArray(method.outChannels))
                             }
                             if (method.formats.isNotEmpty()) {
-                                put("formats", buildJsonArray {
-                                    for (format in method.formats) {
-                                        add(kotlinx.serialization.json.JsonPrimitive(format))
-                                    }
-                                })
+                                put("formats", stringArray(method.formats))
                             }
                         })
                     }
@@ -177,6 +138,17 @@ object MessageBuilder {
             })
         }
         return message.toString()
+    }
+
+    private fun stringArray(values: List<String>) = buildJsonArray {
+        for (value in values) add(kotlinx.serialization.json.JsonPrimitive(value))
+    }
+
+    private fun formatObject(format: FormatEntry) = buildJsonObject {
+        put("codec", format.codec)
+        put("sample_rate", format.sampleRate)
+        put("channels", format.channels)
+        put("bit_depth", format.bitDepth)
     }
 
     fun buildClientTime(clientTransmittedMicros: Long): String {
@@ -204,16 +176,17 @@ object MessageBuilder {
     }.toString()
 
     /**
-     * Build `client/pair-init` for the Dynamic Pairing Code flow.
+     * Build `client/pair-init`, which starts the attempt.
      *
-     * `commit_B = SHA-256("sendspin-pair-commit-v1" || nonce_B)` ([PairingCode.commit]).
-     * Starts the attempt: `pairing_index` folds into the CPace `sid`.
+     * @param commitB `SHA-256("sendspin-pair-commit-v1" || nonce_B)`
+     *   ([PairingCode.commit]). "Required in the Dynamic Pairing Code Flow;
+     *   absent otherwise", so the Pairing PSK flow passes null.
      */
-    fun buildClientPairInit(pairingIndex: Int, commitB: ByteArray): String = buildJsonObject {
+    fun buildClientPairInit(pairingIndex: Int, commitB: ByteArray? = null): String = buildJsonObject {
         put("type", SendSpinProtocol.MessageType.CLIENT_PAIR_INIT)
         put("payload", buildJsonObject {
             put("pairing_index", pairingIndex)
-            put("commit_B", Base64Url.encode(commitB))
+            if (commitB != null) put("commit_B", Base64Url.encode(commitB))
         })
     }.toString()
 
@@ -245,15 +218,23 @@ object MessageBuilder {
     }.toString()
 
     /**
+     * Build `client/pair-retry` for the Dynamic Pairing Code flow.
+     *
+     * `pairing.md#client--server-clientpair-retry`: "Sent in place of
+     * `client/pair-confirm` when `server_kc` fails to verify and the client
+     * admits another round", with "payload: `{}`".
+     */
+    fun buildClientPairRetry(): String = buildJsonObject {
+        put("type", SendSpinProtocol.MessageType.CLIENT_PAIR_RETRY)
+        put("payload", buildJsonObject { })
+    }.toString()
+
+    /**
      * Build `client/pair-finalize` for the Pairing PSK flow.
      *
      * `pairing.md#client--server-clientpair-finalize`: "In the Pairing PSK
-     * Flow, it starts the pairing attempt and is sent immediately after the
-     * `server/activate`, carrying the PSK directly."
-     *
-     * Exactly one of `long_term_psk` and `wrapped_psk` is ever present, and the
-     * wrapped form belongs to the PIN methods this client does not offer - so
-     * only the direct field is emitted here.
+     * Flow, it is sent immediately after `client/pair-init` without waiting
+     * for a server response, carrying the PSK directly."
      */
     fun buildClientPairFinalize(longTermPsk: ByteArray): String {
         require(longTermPsk.size == 32) {
@@ -294,40 +275,6 @@ object MessageBuilder {
     }.toString()
 
     /** The typed form. Prefer this: a bare string can invent a reason. */
-    /**
-     * A `management/result`.
-     *
-     * Deliberately omits the `storage` accounting object. "a client whose
-     * storage is effectively unbounded or of unknown size omits the key, and
-     * the server relies on `storage_exhausted` alone" - records are roughly a
-     * hundred bytes in EncryptedSharedPreferences on a filesystem measured in
-     * gigabytes, so any capacity figure we invented would corrupt the server's
-     * free/cost arithmetic. `storage_exhausted` stays authoritative for a
-     * genuine write failure.
-     *
-     * Also carries no request identifier: replies are matched to requests by
-     * ordering alone.
-     *
-     * @param data merged into the payload, and only when the operation
-     *   succeeded. A failure that carried state would invite the server to read
-     *   it out of a reply saying the operation did not happen.
-     */
-    fun buildManagementResult(
-        code: ManagementResultCode,
-        data: JsonObject? = null,
-    ): String {
-        val message = buildJsonObject {
-            put("type", SendSpinProtocol.MessageType.MANAGEMENT_RESULT)
-            put("payload", buildJsonObject {
-                put("result", code.wire)
-                if (code == ManagementResultCode.OK && data != null) {
-                    for ((key, value) in data) put(key, value)
-                }
-            })
-        }
-        return message.toString()
-    }
-
     fun buildGoodbye(reason: GoodbyeReason): String =
         buildGoodbye(reason.wire)
 
@@ -355,6 +302,14 @@ object MessageBuilder {
      *   external system (messaging.md#external-source-handling). It is NOT the
      *   way to report a sync problem, which is why the convergence gate lives
      *   at the call site rather than here.
+     * @param format the format the player currently prefers, which "MUST be one
+     *   of the entries in `supported_formats`". Null means no overridden
+     *   preference, and the server falls back to the hello's priority order.
+     * @param artworkRoleActive whether to include the `artwork` object. A role
+     *   that defines a state object must report it once active, and the server
+     *   sends no artwork until it has.
+     * @param offerSetOutputDelay whether `supported_commands` lists
+     *   `set_output_delay`
      */
     fun buildPlayerState(
         volume: Int,
@@ -363,18 +318,19 @@ object MessageBuilder {
         outputDelayMs: Double = 0.0,
         requiredLeadTimeMs: Int = SendSpinProtocol.PlayerTiming.REQUIRED_LEAD_TIME_MS,
         minBufferMs: Int = SendSpinProtocol.PlayerTiming.MIN_BUFFER_MS,
-        playerRoleActive: Boolean = true
+        playerRoleActive: Boolean = true,
+        format: FormatEntry? = null,
+        artworkRoleActive: Boolean = false,
+        offerSetOutputDelay: Boolean = true,
     ): String {
         val message = buildJsonObject {
             put("type", SendSpinProtocol.MessageType.CLIENT_STATE)
             put("payload", buildJsonObject {
                 put("available", available)
-                // "player?: object - only if client has player role". Sending it
-                // for an inactive role is a compliance failure: aiosendspin
-                // rejects the connection outright with "client/state carried a
-                // player object for an inactive role". A client whose roles are
-                // all state-less still sends this message - `available` alone is
-                // what unlocks the server's streams.
+                // "player?: object - only if the `player` role is active". A
+                // client whose roles are all state-less still sends this
+                // message - `available` alone is what unlocks the server's
+                // streams.
                 if (playerRoleActive) put("player", buildJsonObject {
                     put("volume", volume)
                     put("muted", muted)
@@ -385,14 +341,41 @@ object MessageBuilder {
                     // (DAC latency, audio buffers), which the client
                     // compensates itself". Reporting that here would invite the
                     // server to compensate a second time.
-                    put("static_delay_ms", outputDelayMs.roundToInt().coerceIn(0, 5000))
+                    put("output_delay_ms", outputDelayMs.roundToInt().coerceIn(0, 5000))
                     // Both timing fields are always required for players.
                     put("required_lead_time_ms", requiredLeadTimeMs)
-                    put("min_buffer_ms", minBufferMs)
-                    // 9.1.1: volume/mute belong to client/hello support only.
-                    // State-level supported_commands accepts set_static_delay.
+                    // "range 0-5000"; a large negative sync offset adds more.
+                    put("min_buffer_ms", minBufferMs.coerceIn(0, 5000))
+                    // "subset of: 'volume', 'mute', 'set_output_delay'".
+                    // Advertises settability, not reportability: the spec says a
+                    // server "MUST NOT treat a reported volume or muted as
+                    // settable while the matching command is absent" from this
+                    // list. We handle all three, but `set_output_delay` is
+                    // withheld where the caller may not offer it.
                     put("supported_commands", buildJsonArray {
-                        add(kotlinx.serialization.json.JsonPrimitive("set_static_delay"))
+                        add(kotlinx.serialization.json.JsonPrimitive("volume"))
+                        add(kotlinx.serialization.json.JsonPrimitive("mute"))
+                        if (offerSetOutputDelay) add(kotlinx.serialization.json.JsonPrimitive("set_output_delay"))
+                    })
+                    if (format != null) put("format", formatObject(format))
+                })
+                // roles/artwork/v1.md: album art on channel 0 and the artist
+                // image on channel 1, both at the size the UI renders. The
+                // array is positional from channel 0.
+                if (artworkRoleActive) put("artwork", buildJsonObject {
+                    put("channels", buildJsonArray {
+                        add(buildJsonObject {
+                            put("source", "album")
+                            put("format", "jpeg")
+                            put("width", SendSpinProtocol.Artwork.REQUEST_SIZE)
+                            put("height", SendSpinProtocol.Artwork.REQUEST_SIZE)
+                        })
+                        add(buildJsonObject {
+                            put("source", "artist")
+                            put("format", "jpeg")
+                            put("width", SendSpinProtocol.Artwork.ARTIST_REQUEST_SIZE)
+                            put("height", SendSpinProtocol.Artwork.ARTIST_REQUEST_SIZE)
+                        })
                     })
                 })
             })
@@ -405,8 +388,16 @@ object MessageBuilder {
      *
      * @param volume only set if [command] is "volume" (0-100)
      * @param mute only set if [command] is "mute"
+     * @param positionMs only set if [command] is "seek" (0 to seek_max_ms)
+     * @param offsetMs only set if [command] is "seek_relative" (signed)
      */
-    fun buildCommand(command: String, volume: Int? = null, mute: Boolean? = null): String {
+    fun buildCommand(
+        command: String,
+        volume: Int? = null,
+        mute: Boolean? = null,
+        positionMs: Long? = null,
+        offsetMs: Long? = null,
+    ): String {
         val message = buildJsonObject {
             put("type", SendSpinProtocol.MessageType.CLIENT_COMMAND)
             put("payload", buildJsonObject {
@@ -414,32 +405,8 @@ object MessageBuilder {
                     put("command", command)
                     if (volume != null) put("volume", volume.coerceIn(0, 100))
                     if (mute != null) put("mute", mute)
-                })
-            })
-        }
-        return message.toString()
-    }
-
-    /**
-     * Build a stream/request-format message for the player role.
-     *
-     * All fields optional; omitted fields keep their current value on the
-     * server. The server responds with stream/start carrying the new format.
-     */
-    fun buildStreamRequestFormat(
-        codec: String? = null,
-        sampleRate: Int? = null,
-        channels: Int? = null,
-        bitDepth: Int? = null
-    ): String {
-        val message = buildJsonObject {
-            put("type", SendSpinProtocol.MessageType.STREAM_REQUEST_FORMAT)
-            put("payload", buildJsonObject {
-                put("player", buildJsonObject {
-                    if (codec != null) put("codec", codec)
-                    if (sampleRate != null) put("sample_rate", sampleRate)
-                    if (channels != null) put("channels", channels)
-                    if (bitDepth != null) put("bit_depth", bitDepth)
+                    if (positionMs != null) put("position_ms", positionMs)
+                    if (offsetMs != null) put("offset_ms", offsetMs)
                 })
             })
         }
@@ -468,7 +435,7 @@ object MessageBuilder {
      *
      * The advertised list never contains a codec other than [preferredCodec] or
      * `"pcm"`, and when both are present the preferred codec appears first
-     * (each with stereo+mono variants at the appropriate bit depths). Edge cases:
+     * (each in stereo at the appropriate bit depths). Edge cases:
      * - If [preferredCodec] is not supported on this device, it is silently dropped
      *   and only PCM is advertised. The Settings UI surfaces supported codecs
      *   explicitly; this fallback exists so a connection can still succeed even
@@ -506,18 +473,16 @@ object MessageBuilder {
                     listOf(SendSpinProtocol.AudioFormat.BIT_DEPTH)
                 }
                 for (bitDepth in depths) {
-                    // Stereo
+                    // Stereo only. A change of channel count needs a new
+                    // AudioTrack, so it cannot be made without a gap: "A
+                    // player that cannot switch its output between the
+                    // formats it lists without a gap SHOULD list a single
+                    // sample_rate and channels" (roles/player/v1.md). The
+                    // server mixes a mono source up for us.
                     add(FormatEntry(
                         codec = codec,
                         sampleRate = SendSpinProtocol.AudioFormat.SAMPLE_RATE,
                         channels = SendSpinProtocol.AudioFormat.CHANNELS,
-                        bitDepth = bitDepth
-                    ))
-                    // Mono
-                    add(FormatEntry(
-                        codec = codec,
-                        sampleRate = SendSpinProtocol.AudioFormat.SAMPLE_RATE,
-                        channels = SendSpinProtocol.AudioFormat.CHANNELS_MONO,
                         bitDepth = bitDepth
                     ))
                 }

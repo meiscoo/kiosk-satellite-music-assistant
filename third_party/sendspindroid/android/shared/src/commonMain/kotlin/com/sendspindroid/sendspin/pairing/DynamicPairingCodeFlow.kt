@@ -9,18 +9,26 @@ import com.sendspindroid.sendspin.crypto.secureRandomBytes
 sealed interface DynamicPairingEvent {
 
     /**
-     * A `server/activate` declaring the `dynamic_pin` method.
+     * A `server/activate` admitting a `dynamic_pairing_code` attempt.
      *
-     * @param pairingIndex the attempt counter, as sent in `client/pair-init`
-     *   and `client/pair-pending` and folded into the CPace `sid`.
+     * @param pairingIndex the number of pairing activations received since the
+     *   last Noise handshake, as sent in `client/pair-init` and
+     *   `client/pair-pending` and folded into the CPace `sid`.
+     * @param format the activation's emission format, one this client offers.
      */
-    data class PairingActivation(val pairingIndex: Int) : DynamicPairingEvent
+    data class PairingActivation(
+        val pairingIndex: Int,
+        val format: PairingCodeFormat,
+    ) : DynamicPairingEvent
 
     /** The local pairing window opened, ending a gesture-gated wait. */
     object WindowOpened : DynamicPairingEvent
 
-    /** `server/pair-init`: the server's nonce contribution, `nonce_A`. */
-    data class ServerPairInit(val nonceA: ByteArray) : DynamicPairingEvent
+    /**
+     * `server/pair-init`, which begins a round. Only the first round's
+     * carries the server's nonce contribution, `nonce_A`.
+     */
+    data class ServerPairInit(val nonceA: ByteArray?) : DynamicPairingEvent
 
     /** `server/pair-auth`: the server's CPace public share, `Ya`. */
     data class ServerPairAuth(val ya: ByteArray) : DynamicPairingEvent
@@ -31,7 +39,7 @@ sealed interface DynamicPairingEvent {
     /** `server/pair-finalize`: the server has persisted its side. */
     object ServerPairFinalize : DynamicPairingEvent
 
-    /** A `server/activate` without `dynamic_pin`, which ends any attempt. */
+    /** A `server/activate` that does not admit a `dynamic_pairing_code` attempt, which ends any attempt. */
     object NonPairingActivation : DynamicPairingEvent
 
     object AttemptTimeout : DynamicPairingEvent
@@ -62,13 +70,22 @@ sealed interface DynamicPairingAction {
 
     object StartAttemptTimeout : DynamicPairingAction
 
-    /** Show the code to the operator. */
-    data class EmitPairingCode(val code: String) : DynamicPairingAction
+    /**
+     * Show the code to the operator: six digits, or in [PairingCodeFormat.QR_CODE]
+     * the version-1 pairing token to render as a QR code.
+     */
+    data class EmitPairingCode(val code: String, val format: PairingCodeFormat) : DynamicPairingAction
 
     /** Send `client/pair-auth` carrying the CPace public share `Yb`. */
     data class SendPairAuth(val yb: ByteArray) : DynamicPairingAction
 
     data class SendPairAbort(val reason: String) : DynamicPairingAction
+
+    /**
+     * Send `client/pair-retry`, asking for another round. The code stays
+     * shown and the attempt timer keeps running.
+     */
+    object SendPairRetry : DynamicPairingAction
 
     /** Send `client/pair-confirm` carrying the MCF tag `Tb` and the wrapped `nonce_B` opening. */
     class SendPairConfirm(tb: ByteArray, wrappedNonceB: ByteArray) : DynamicPairingAction {
@@ -112,12 +129,22 @@ sealed interface DynamicPairingAction {
  * live connection.
  *
  * States: `Idle -> AwaitingGesture -> AwaitingServerInit -> AwaitingAuth ->
- * AwaitingConfirm -> AwaitingFinalize -> Done`. Single attempt at a time; the
- * connection owns one of these.
+ * AwaitingConfirm -> AwaitingFinalize -> Done`, with `AwaitingConfirm ->
+ * AwaitingNextRound -> AwaitingAuth` for each round after the first, or
+ * `Aborted` once either side has sent `pair/abort`. Single attempt at a time;
+ * the connection owns one of these.
+ *
+ * An attempt runs rounds against one pairing code (`pairing.md#rounds`). A
+ * failed `server_kc` sends `client/pair-retry`, and the server's next
+ * `server/pair-init` starts a separate CPace run under that round's own
+ * `sid`; the code stays shown and the attempt timer keeps running. At the
+ * round limit the failure aborts with `pairing_code_mismatch` instead, and
+ * later attempts are held back with `client/pair-pending` until the operator
+ * allows pairing. This client holds back only at the limit, never earlier.
  *
  * @param handshakeHash the Noise handshake hash `h` for this connection.
- * @param counter brute-force protection; shared across attempts on this
- *   client, not partitioned by server.
+ * @param counter the round count; shared across attempts on this client, not
+ *   partitioned by server.
  * @param suite the negotiated cipher suite, needed to seal `client/pair-confirm`'s
  *   `nonce_B` opening and `client/pair-finalize`'s wrapped PSK.
  */
@@ -128,15 +155,48 @@ class DynamicPairingCodeFlow(
 ) {
 
     private enum class State {
-        IDLE, AWAITING_GESTURE, AWAITING_SERVER_INIT, AWAITING_AUTH, AWAITING_CONFIRM, AWAITING_FINALIZE, DONE
+        IDLE, AWAITING_GESTURE, AWAITING_SERVER_INIT, AWAITING_AUTH, AWAITING_CONFIRM, AWAITING_FINALIZE, DONE,
+
+        /** `client/pair-retry` sent; the next round's `server/pair-init` is due. */
+        AWAITING_NEXT_ROUND,
+
+        /**
+         * `pair/abort` has been sent or received. "A client that has aborted
+         * an attempt likewise silently discards pairing messages received
+         * before the next `server/activate`."
+         */
+        ABORTED;
+
+        val inAttempt: Boolean get() = this != IDLE && this != DONE && this != ABORTED
     }
 
     private var state: State = State.IDLE
 
+    /**
+     * "In progress from `client/pair-init` until success or `pair/abort`."
+     * Waiting for the gesture is before that: `client/pair-pending` "precedes
+     * an attempt and does not start it".
+     */
+    val attemptInProgress: Boolean get() = state.inAttempt && state != State.AWAITING_GESTURE
+
+    /** Holding the attempt back until the operator's gesture, having sent `client/pair-pending`. */
+    val awaitingGesture: Boolean get() = state == State.AWAITING_GESTURE
+
     private var pairingIndex: Int = 0
+
+    private var format: PairingCodeFormat = PairingCodeFormat.DIGITS
 
     /** The client's nonce contribution. Discarded on every exit path. */
     private var nonceB: ByteArray? = null
+
+    /** The attempt's pairing code, derived in the first round and emitted again in each. */
+    private var code: String? = null
+
+    /** The CPace `PRS` for [code], the same in every round. Discarded on every exit path. */
+    private var prs: ByteArray? = null
+
+    /** The round within the attempt, 1 for the first. It goes into the CPace `sid`. */
+    private var round: Int = 0
 
     private var responder: CPaceResponder? = null
 
@@ -150,10 +210,10 @@ class DynamicPairingCodeFlow(
         is DynamicPairingEvent.ServerPairAuth -> onServerPairAuth(event)
         is DynamicPairingEvent.ServerPairConfirm -> onServerPairConfirm(event)
         DynamicPairingEvent.ServerPairFinalize -> onServerPairFinalize()
-        DynamicPairingEvent.AttemptTimeout -> onAttemptTimeout()
+        DynamicPairingEvent.AttemptTimeout -> abort(PairAbortReason.ATTEMPT_TIMEOUT)
+        DynamicPairingEvent.UserCancelled -> abort(PairAbortReason.USER_CANCELLED)
+        is DynamicPairingEvent.PairAbortReceived -> onPairAbortReceived()
         DynamicPairingEvent.NonPairingActivation,
-        is DynamicPairingEvent.PairAbortReceived,
-        DynamicPairingEvent.UserCancelled,
         DynamicPairingEvent.ConnectionClosed,
         -> onTerminal()
     }
@@ -163,14 +223,17 @@ class DynamicPairingCodeFlow(
         // during a pairing attempt. On receipt the client abandons the
         // attempt, discarding all pairing state." A re-activation mid-attempt
         // must reset completely, not layer new state over live state.
-        val abandoning = state != State.IDLE && state != State.DONE
+        val abandoning = state.inAttempt
         discard()
         pairingIndex = event.pairingIndex
+        format = event.format
 
         val actions = mutableListOf<DynamicPairingAction>()
         if (abandoning) actions.add(DynamicPairingAction.StopEmittingCode)
 
-        if (counter.isEscalated) {
+        // At the round limit the client must "hold attempts back until a
+        // deliberate, manufacturer-defined operator action".
+        if (counter.roundLimitReached) {
             state = State.AWAITING_GESTURE
             actions.add(DynamicPairingAction.SendPairPending(pairingIndex))
             actions.add(DynamicPairingAction.RequestGesture)
@@ -186,6 +249,8 @@ class DynamicPairingCodeFlow(
         // AWAITING_GESTURE (e.g. a stray double-tap) is not protocol
         // misbehaviour and must not close a healthy connection.
         if (state != State.AWAITING_GESTURE) return emptyList()
+        // The operator action "also resets the count".
+        counter.onOperatorAllowed()
         return startAttempt()
     }
 
@@ -199,18 +264,61 @@ class DynamicPairingCodeFlow(
         )
     }
 
+    /**
+     * `server/pair-init` begins a round: "On the first round's message the
+     * client derives the pairing code. On each receipt it emits the code".
+     */
     private fun onServerPairInit(event: DynamicPairingEvent.ServerPairInit): List<DynamicPairingAction> {
-        val nonce = nonceB
-        if (state != State.AWAITING_SERVER_INIT || nonce == null) return protocolError()
+        if (state == State.ABORTED) return emptyList()
+        // nonce_A is "Present in the first round only", so a first round
+        // without one and a later round with one are both out of sequence.
+        val nonceA = event.nonceA
+        val (roundCode, roundPrs) = when (state) {
+            State.AWAITING_SERVER_INIT -> {
+                val nonce = nonceB
+                if (nonceA == null || nonce == null) return protocolError()
+                round = 1
+                derive(nonceA, nonce).also { (c, p) -> code = c; prs = p }
+            }
+            State.AWAITING_NEXT_ROUND -> {
+                val current = code
+                val currentPrs = prs
+                if (nonceA != null || current == null || currentPrs == null) return protocolError()
+                round += 1
+                current to currentPrs
+            }
+            else -> return protocolError()
+        }
 
-        val code = PairingCode.deriveDigits(handshakeHash, event.nonceA, nonce)
-        counter.onEmissionStarted()
-        responder = CPaceResponder(prs = code.encodeToByteArray(), sid = sidFor(pairingIndex))
+        // Counted before the code goes out, so the round counts even if the
+        // attempt then ends.
+        counter.onRoundStarted()
+        // "a separate CPace run - fresh scalars, its own sid".
+        responder = CPaceResponder(prs = roundPrs, sid = sidFor(pairingIndex, round))
         state = State.AWAITING_AUTH
-        return listOf(DynamicPairingAction.EmitPairingCode(code))
+        return listOf(DynamicPairingAction.EmitPairingCode(roundCode, format))
+    }
+
+    /**
+     * The code to emit and the CPace `PRS`, per `pairing.md`, "Pairing code
+     * derivation". In `digits` the `PRS` is "these 6 ASCII digits". In
+     * `qr_code` it is "these 24 raw bytes", while the code is emitted as the
+     * version-1 pairing token that carries them ("QR-code emission"): the
+     * token's own characters never enter CPace.
+     */
+    private fun derive(nonceA: ByteArray, nonceB: ByteArray): Pair<String, ByteArray> = when (format) {
+        PairingCodeFormat.DIGITS -> {
+            val digits = PairingCode.deriveDigits(handshakeHash, nonceA, nonceB)
+            digits to digits.encodeToByteArray()
+        }
+        PairingCodeFormat.QR_CODE -> {
+            val raw = PairingCode.deriveQrCode(handshakeHash, nonceA, nonceB)
+            PairingToken.encodePairingCode(raw) to raw
+        }
     }
 
     private fun onServerPairAuth(event: DynamicPairingEvent.ServerPairAuth): List<DynamicPairingAction> {
+        if (state == State.ABORTED) return emptyList()
         val r = responder
         if (state != State.AWAITING_AUTH || r == null) return protocolError()
 
@@ -227,17 +335,25 @@ class DynamicPairingCodeFlow(
     }
 
     private fun onServerPairConfirm(event: DynamicPairingEvent.ServerPairConfirm): List<DynamicPairingAction> {
+        if (state == State.ABORTED) return emptyList()
         val r = responder
         val nonce = nonceB
         if (state != State.AWAITING_CONFIRM || r == null || nonce == null) return protocolError()
 
         if (!r.verify(event.ta)) {
-            discard()
-            return listOf(DynamicPairingAction.SendPairAbort(PairAbortReason.PAIRING_CODE_MISMATCH))
+            // "The client SHOULD retry, and MUST abort instead at the round
+            // limit."
+            if (counter.roundLimitReached) return abort(PairAbortReason.PAIRING_CODE_MISMATCH)
+            // "A retry keeps the attempt, its pairing code, and its running
+            // attempt timeout in place", so no StopEmittingCode: it would
+            // clear the code and the timer.
+            responder = null
+            state = State.AWAITING_NEXT_ROUND
+            return listOf(DynamicPairingAction.SendPairRetry)
         }
 
         counter.onServerKcVerified()
-        val sid = sidFor(pairingIndex)
+        val sid = sidFor(pairingIndex, round)
         val isk = r.isk
         val wrappedNonceB = PairingWrap.seal(suite, PairingWrap.wrapKey(PairingWrap.NONCE_LABEL, sid, isk), nonce)
         val psk = secureRandomBytes(Psk.PSK_SIZE)
@@ -251,6 +367,7 @@ class DynamicPairingCodeFlow(
     }
 
     private fun onServerPairFinalize(): List<DynamicPairingAction> {
+        if (state == State.ABORTED) return emptyList()
         val psk = pendingPsk
         if (state != State.AWAITING_FINALIZE || psk == null) return protocolError()
 
@@ -262,16 +379,34 @@ class DynamicPairingCodeFlow(
         return listOf(action, DynamicPairingAction.StopEmittingCode)
     }
 
-    private fun onAttemptTimeout(): List<DynamicPairingAction> {
-        if (state == State.IDLE || state == State.DONE) return protocolError()
+    /**
+     * End the attempt from this side: a failed `server_kc` at the round
+     * limit, the attempt timeout, or the operator cancelling. "Aborts a
+     * pairing attempt, started or not", so a gesture-gated attempt is aborted
+     * the same way.
+     */
+    private fun abort(reason: String): List<DynamicPairingAction> {
+        // A local timer or a stray tap with nothing in flight has nothing to abort.
+        if (!state.inAttempt) return emptyList()
         discard()
-        return listOf(DynamicPairingAction.SendPairAbort(PairAbortReason.ATTEMPT_TIMEOUT), DynamicPairingAction.StopEmittingCode)
+        state = State.ABORTED
+        return listOf(DynamicPairingAction.SendPairAbort(reason), DynamicPairingAction.StopEmittingCode)
+    }
+
+    /** The server ended the attempt. Nothing is sent back. */
+    private fun onPairAbortReceived(): List<DynamicPairingAction> {
+        // "A pair/abort received after the receiver has itself ended the
+        // attempt has no effect."
+        if (state.inAttempt) {
+            discard()
+            state = State.ABORTED
+        }
+        return listOf(DynamicPairingAction.StopEmittingCode)
     }
 
     /**
-     * `NonPairingActivation`, `PairAbortReceived`, `UserCancelled`,
-     * `ConnectionClosed`: always terminal, regardless of the current state --
-     * discard everything, persist nothing.
+     * `NonPairingActivation`, `ConnectionClosed`: always terminal, regardless
+     * of the current state -- discard everything, persist nothing.
      */
     private fun onTerminal(): List<DynamicPairingAction> {
         discard()
@@ -287,6 +422,10 @@ class DynamicPairingCodeFlow(
     private fun discard() {
         nonceB?.fill(0)
         nonceB = null
+        code = null
+        prs?.fill(0)
+        prs = null
+        round = 0
         responder = null
         pendingPsk?.fill(0)
         pendingPsk = null
@@ -297,25 +436,25 @@ class DynamicPairingCodeFlow(
         private val SID_LABEL = "sendspin-pair-pake-v1".encodeToByteArray()
 
         /**
-         * `sid = "sendspin-pair-pake-v1" || h || pairing_index` (big-endian uint32).
+         * `sid = "sendspin-pair-pake-v1" || h || pairing_index || round`, the
+         * last two as big-endian uint32 (`pairing.md#pake`).
          *
          * `pairing_index` is used exactly as received on `PairingActivation`,
-         * with no re-basing here. The reference implementation's counter
-         * (`aiosendspin`'s `client/connection.py` `_pairing_index`, also
-         * `server/connection.py`) starts at 0 and is incremented BEFORE use,
-         * so the first attempt on a connection is already `pairing_index = 1`
-         * by the time it reaches `_pake_sid` (`aiosendspin/noise/pairing.py`).
+         * with no re-basing here: the first pairing activation after a Noise
+         * handshake is index 1. `round` is "the number of the round within
+         * the attempt, 1 for the first"; the server counts it up when
+         * `client/pair-retry` arrives, so the round after the first retry is 2.
          */
-        internal fun sidFor(handshakeHash: ByteArray, pairingIndex: Int): ByteArray {
-            val counterBytes = byteArrayOf(
-                (pairingIndex ushr 24).toByte(),
-                (pairingIndex ushr 16).toByte(),
-                (pairingIndex ushr 8).toByte(),
-                pairingIndex.toByte(),
-            )
-            return SID_LABEL + handshakeHash + counterBytes
-        }
+        internal fun sidFor(handshakeHash: ByteArray, pairingIndex: Int, round: Int): ByteArray =
+            SID_LABEL + handshakeHash + uint32(pairingIndex) + uint32(round)
+
+        private fun uint32(value: Int): ByteArray = byteArrayOf(
+            (value ushr 24).toByte(),
+            (value ushr 16).toByte(),
+            (value ushr 8).toByte(),
+            value.toByte(),
+        )
     }
 
-    private fun sidFor(pairingIndex: Int): ByteArray = sidFor(handshakeHash, pairingIndex)
+    private fun sidFor(pairingIndex: Int, round: Int): ByteArray = sidFor(handshakeHash, pairingIndex, round)
 }

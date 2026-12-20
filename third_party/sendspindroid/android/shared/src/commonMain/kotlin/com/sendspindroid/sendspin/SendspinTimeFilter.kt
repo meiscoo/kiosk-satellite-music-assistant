@@ -1,51 +1,49 @@
 package com.sendspindroid.sendspin
 
-import com.sendspindroid.sendspin.latency.StaticDelaySource
 import com.sendspindroid.shared.log.Log
 import com.sendspindroid.shared.platform.Platform
-import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
+import kotlin.math.roundToLong
 import kotlin.math.sqrt
 
 /**
- * Two-state Kalman filter that estimates server-clock offset (and an
- * internal drift state) from NTP-style 4-timestamp measurements.
+ * Two-state Kalman filter that estimates the server-clock offset and the
+ * drift between the two clocks from NTP-style 4-timestamp measurements.
  *
- * ## Public conversion contract
+ * ## Conversions
  *
- * [serverToClient] and [clientToServer] convert by **offset only**; drift
- * is intentionally not applied. This is a deliberate divergence from
- * the upstream `Sendspin/time-filter` reference (which applies a
- * significance-gated drift term in its conversions).
+ * [serverToClient] and [clientToServer] apply the offset and, once the
+ * drift estimate is statistically significant, the drift accumulated since
+ * the last measurement:
  *
- * On Android, hardware DAC clock control is not exposed to userspace, so
- * a drift-applied conversion would produce a predicted server-time the
- * audio renderer cannot achieve, leaving the sample-insert/drop loop to
- * chase a sustained sync error. The same pattern is used by Spotify
- * Connect, Roon RAAT, Snapcast, the AirPlay shairport-sync DAC-clock
- * fallback path, and the Python `sendspin-cli` reference player.
+ *     server = client + offset + drift * (client - lastUpdate)
  *
- * Drift compensation lives downstream in `SyncAudioPlayer`'s
- * sample-insert/drop loop, with `SyncErrorFilter` smoothing the
- * measured DAC-vs-expected-server-time error. Do not "fix" the
- * conversions to apply drift without revisiting that architecture.
+ * This is the conversion of the upstream `Sendspin/time-filter` reference
+ * and of aiosendspin's `compute_server_time` / `compute_client_time`. The
+ * mapping follows the estimated clock rate between measurements, so the
+ * playback reference does not hold still and then step at each update.
+ *
+ * The conversions run on the audio thread while measurements arrive on the
+ * network thread. Everything a reader needs is published as one immutable
+ * [Snapshot], so offset, drift and update time always belong together.
+ *
+ * This is the drift between the device's monotonic clock and the server
+ * clock. The DAC has its own clock; `SyncAudioPlayer` measures what is
+ * left against AudioTrack timestamps and corrects it by sample insert/drop.
  *
  * ## Reference
  *
- * Algorithm core matches upstream `Sendspin/time-filter` (Apache-2.0)
- * post-PR #6 (2026-04). Local adaptations are documented at their
- * respective sites in this file.
+ * A port of upstream `Sendspin/time-filter` (Apache-2.0) at 531e270,
+ * `cpp/sendspin_time_filter.cpp`, expression for expression ("Clients MUST
+ * use the time-filter algorithm"); SendspinTimeFilterGoldenTest holds it to
+ * vectors from a transcription of the C++. What is added here does not
+ * change its output: the readiness and convergence flags, and the playout
+ * terms of [serverToClient] / [clientToServer].
  */
 class SendspinTimeFilter {
 
     companion object {
-        // Algorithm and tunables match upstream Sendspin/time-filter (Apache-2.0)
-        // post-PR #6 (2026-04). Local additions on top of upstream are documented
-        // at their respective sites:
-        //   - IQR outlier pre-rejection
-        //   - +/-500 ppm hard drift cap
-        //   - freeze/thaw with covariance inflation across reconnects
-        //   - drift omitted from public conversions (see class KDoc)
+        // Tunables: upstream's Config defaults.
 
         // Process-noise diffusion coefficients. Upstream defaults: zero offset
         // random walk (offset evolves only through drift*dt), and a tiny drift
@@ -73,24 +71,12 @@ class SendspinTimeFilter {
         private const val FORGETTING_VARIANCE_FACTOR = FORGETTING_FACTOR * FORGETTING_FACTOR
         private const val MIN_SAMPLES_FOR_FORGETTING = 100
 
-        // Drift-significance gate. Drift is only used in internal prediction
-        // when drift^2 > DRIFT_SIGNIFICANCE_THRESHOLD^2 * drift_covariance,
-        // i.e., when the estimate is at least k sigma from zero.
+        // Drift-significance gate. The conversions only apply drift when
+        // drift^2 > DRIFT_SIGNIFICANCE_THRESHOLD^2 * drift_covariance, i.e.,
+        // when the estimate is at least k sigma from zero.
         private const val DRIFT_SIGNIFICANCE_THRESHOLD = 2.0
         private const val DRIFT_SIGNIFICANCE_THRESHOLD_SQUARED =
             DRIFT_SIGNIFICANCE_THRESHOLD * DRIFT_SIGNIFICANCE_THRESHOLD
-
-        // Local: IQR-based outlier pre-rejection ahead of the Kalman update.
-        // Defends against heavy-tailed wifi/cellular RTT spikes that upstream
-        // does not see in its testbed.
-        private const val OUTLIER_WINDOW_SIZE = 10
-        private const val OUTLIER_IQR_MULTIPLIER = 3.0
-        private const val MIN_OUTLIER_MEASUREMENTS = 5
-
-        // Local: hard cap on drift to keep prediction sane if a measurement
-        // sequence transiently suggests an unphysical clock-rate difference.
-        // 500 ppm is generous compared to typical phone crystals (10-50 ppm).
-        private const val MAX_DRIFT = 5e-4
 
         // Readiness and convergence reporting.
         private const val MIN_MEASUREMENTS = 2
@@ -100,92 +86,81 @@ class SendspinTimeFilter {
         private const val TAG = "SendspinTimeFilter"
     }
 
-    // Lock for protecting filter state mutations (addMeasurement, reset, freeze, thaw).
-    // Hot-path readers (serverToClient, clientToServer) use @Volatile fields instead of
-    // locking to avoid blocking the audio thread.
+    // Guards the filter state below (addMeasurement, reset).
+    // Nothing outside the lock reads that state; other threads read [snapshot].
     private val lock = Any()
 
     // State vector: [offset, drift]
-    // offset is stored as AtomicLong (bit-cast from Double via toRawBits /
-    // fromBits) so reads on 32-bit JVMs are atomic. The covariance matrix
-    // (p00, p01, p10, p11) is still guarded by [lock] on writes. Readers
-    // on the audio thread (serverToClient, clientToServer) read offset
-    // lock-free via the Double property accessor below.
-    private val offsetBits = AtomicLong(0L)
-
-    private var offset: Double
-        get() = Double.fromBits(offsetBits.get())
-        set(value) { offsetBits.set(value.toRawBits()) }
-
+    private var offset: Double = 0.0
     private var drift: Double = 0.0
 
-    // Covariance matrix (2x2)
-    private var p00: Double = Double.MAX_VALUE  // offset variance
-    private var p01: Double = 0.0               // offset-drift covariance
-    private var p10: Double = 0.0               // drift-offset covariance
-    private var p11: Double = 0.0               // drift variance
+    // Covariance matrix (2x2, symmetric)
+    private var offsetCovariance: Double = Double.POSITIVE_INFINITY
+    private var offsetDriftCovariance: Double = 0.0
+    private var driftCovariance: Double = 0.0
 
-    // Timing state. lastUpdateTime is @Volatile because [lastUpdateTimeUs]
-    // is read lock-free from non-filter threads (e.g. SendSpinClient.
-    // getLastTimeSyncAgeMs); without it, a 64-bit Long load is not
-    // guaranteed atomic on 32-bit JVMs and visibility is not guaranteed
-    // anywhere.
-    @Volatile private var lastUpdateTime: Long = 0
+    // Client time of the last accepted measurement
+    private var lastUpdateTime: Long = 0
+    // Accepted measurements. Upstream's count stops at the forgetting gate;
+    // this one goes on, for readiness and logs, and is compared the same way.
     private var measurementCount: Int = 0
 
     private var useDrift: Boolean = false
 
-    // Outlier pre-rejection: tracks recent accepted offset measurements
-    private val recentOffsets = DoubleArray(OUTLIER_WINDOW_SIZE)
-    private var recentOffsetsIndex = 0
-    private var recentOffsetsCount = 0
-    private var rejectedCount = 0  // Consecutive rejections (for forced acceptance)
+    /**
+     * The filter state as other threads see it. Immutable, and replaced as a
+     * whole by [publish] after every change, so a reader that takes the
+     * reference once works with values from the same update.
+     */
+    private class Snapshot(
+        val offset: Double = 0.0,
+        val drift: Double = 0.0,
+        val useDrift: Boolean = false,
+        val lastUpdateTime: Long = 0,
+        val offsetVariance: Double = Double.POSITIVE_INFINITY,
+        val measurementCount: Int = 0
+    ) {
+        /** The drift the conversions apply: zero until the estimate is significant. */
+        val effectiveDrift: Double get() = if (useDrift) drift else 0.0
+    }
 
-    // Baseline time for relative calculations - prevents drift accumulation over long periods
-    // Set when first measurement is received, used as reference point for time conversions
-    private var baselineClientTime: Long = 0
+    @Volatile private var snapshot = Snapshot()
 
-    // Static delay = auto-measured output latency + user sync offset.
-    // Each source is tracked separately so auto-measurement and user
-    // corrections don't clobber each other. [staticDelayMs] returns the sum.
-    // @Volatile fields: read by audio thread (serverToClient), written from
-    // UI/main or estimator threads.
-    @Volatile private var autoMeasuredDelayMicros: Long = 0
+    /** Publish the current filter state. Call with [lock] held, after every change. */
+    private fun publish() {
+        snapshot = Snapshot(offset, drift, useDrift, lastUpdateTime, offsetCovariance, measurementCount)
+    }
+
+    // Static delay: the sync offset, a server's if it pushed one and the
+    // user's otherwise (syncOffsetMicros). Output latency up to the DAC is
+    // not part of it - the player schedules against AudioTrack timestamps,
+    // which already include it. @Volatile: both fields are read by the audio
+    // thread (serverToClient) and written from others.
+
+    // The user's offset: the settings slider's value, set when the user moves
+    // it and restored when a connection is ready, both on the main thread.
     @Volatile private var userSyncOffsetMicros: Long = 0
-    @Volatile var staticDelaySource: StaticDelaySource = StaticDelaySource.NONE
-        private set
+
+    // A server's push (client/sync_offset) stands in for the user's value
+    // until the user sets one again or the next connection starts
+    // (clearServerSyncOffset): it is that server's correction, not this
+    // device's. reset() keeps it, as it also runs mid-connection.
+    @Volatile private var serverSyncOffsetMicros: Long? = null
+
+    private val syncOffsetMicros: Long
+        get() = serverSyncOffsetMicros ?: userSyncOffsetMicros
 
     // Convergence tracking
     private var convergenceTimeMs: Long = 0L       // Time to reach isConverged
     private var firstMeasurementTimeMs: Long = 0L  // Timestamp of first measurement
     private var hasLoggedConvergence: Boolean = false
 
-    // Frozen state for reconnection - preserves sync across network drops
-    @Volatile private var frozenState: FrozenState? = null
-
-    private data class FrozenState(
-        val offset: Double,
-        val drift: Double,
-        val p00: Double,
-        val p01: Double,
-        val p10: Double,
-        val p11: Double,
-        val measurementCount: Int,
-        val baselineClientTime: Long,
-        val lastUpdateTime: Long,
-        val recentOffsets: DoubleArray,
-        val recentOffsetsIndex: Int,
-        val recentOffsetsCount: Int,
-        val serverName: String?,
-        val serverId: String?
-    )
-
     /**
      * Whether enough measurements have been collected for reliable time conversion.
      * This is the minimum threshold - playback can start, but may need corrections.
      */
     val isReady: Boolean
-        get() = measurementCount >= MIN_MEASUREMENTS && p00.isFinite()
+        get() = snapshot.let { it.measurementCount >= MIN_MEASUREMENTS && it.offsetVariance.isFinite() }
 
     /**
      * Whether the filter has converged to a high-quality sync. Stricter
@@ -195,84 +170,58 @@ class SendspinTimeFilter {
      * be minimal.
      */
     val isConverged: Boolean
-        get() {
-            if (measurementCount < MIN_MEASUREMENTS_FOR_CONVERGENCE || !p00.isFinite()) return false
-            return errorMicros < MAX_ERROR_FOR_CONVERGENCE_US
-        }
+        get() = snapshot.measurementCount >= MIN_MEASUREMENTS_FOR_CONVERGENCE &&
+            errorMicros < MAX_ERROR_FOR_CONVERGENCE_US
 
     /**
      * Current estimated offset in microseconds.
      */
     val offsetMicros: Long
-        get() = offset.toLong()
+        get() = snapshot.offset.toLong()
 
     /**
      * Estimated error (standard deviation) in microseconds.
      */
     val errorMicros: Long
-        get() = if (p00.isFinite() && p00 >= 0) sqrt(p00).toLong() else Long.MAX_VALUE
+        get() = snapshot.offsetVariance.let { if (it.isFinite() && it >= 0) roundHalfAway(sqrt(it)) else Long.MAX_VALUE }
 
     /**
      * Number of measurements collected so far.
      */
     val measurementCountValue: Int
-        get() = measurementCount
+        get() = snapshot.measurementCount
 
     /**
      * Current drift in parts per million (ppm).
      * Positive = server clock running faster than client.
      */
     val driftPpm: Double
-        get() = drift * 1_000_000.0
+        get() = snapshot.drift * 1_000_000.0
 
     /**
      * Time of last measurement update in microseconds (client time).
      */
     val lastUpdateTimeUs: Long
-        get() = lastUpdateTime
+        get() = snapshot.lastUpdateTime
 
     /**
-     * Effective static delay in milliseconds. Sum of the auto-measured
-     * hardware latency and the user's sync-offset correction. Both
-     * components may be written independently by their respective setters.
+     * Static delay in milliseconds: the user's or server's sync-offset
+     * correction.
      *
      * Positive = delay playback (plays later), Negative = advance (plays earlier).
      */
     val staticDelayMs: Double
-        get() = (autoMeasuredDelayMicros + userSyncOffsetMicros) / 1000.0
-
-    /**
-     * Raw auto-measured component (milliseconds).
-     */
-    val autoMeasuredDelayMs: Double
-        get() = autoMeasuredDelayMicros / 1000.0
-
-    /**
-     * Raw user sync-offset component (milliseconds).
-     */
-    val userSyncOffsetMs: Double
-        get() = userSyncOffsetMicros / 1000.0
-
-    /**
-     * Write the auto-measured hardware output latency. Called by
-     * [OutputLatencyEstimator] when measurement converges (source=AUTO)
-     * or times out (source=NONE).
-     */
-    fun setAutoMeasuredDelayMicros(micros: Long, source: StaticDelaySource) {
-        autoMeasuredDelayMicros = micros
-        staticDelaySource = source
-    }
+        get() = syncOffsetMicros / 1000.0
 
     /**
      * The spec's `output_delay_ms`: delay BEYOND the audio port, such as an
      * external amplifier or powered speaker.
      *
-     * Deliberately separate from [staticDelayMs], which is the hardware
-     * latency we measure and compensate ourselves. roles/player/v1.md is
-     * explicit that output delay "does not cover processing delays before the
-     * port (DAC latency, audio buffers), which the client compensates itself",
-     * so folding the two together would report a quantity the server must not
-     * be told about and invite it to compensate a second time.
+     * Deliberately separate from [staticDelayMs], the signed sync offset.
+     * roles/player/v1.md is explicit that output delay "does not cover
+     * processing delays before the port (DAC latency, audio buffers), which
+     * the client compensates itself" - the player does that by scheduling
+     * against AudioTrack timestamps.
      *
      * Non-negative by spec ("Negative values are not supported") and clamped
      * to 0-5000, unlike the signed [staticDelayMs].
@@ -296,22 +245,35 @@ class SendspinTimeFilter {
     }
 
     /**
-     * Write the user's manual sync-offset correction (milliseconds).
-     * Called by the settings slider's broadcast path.
+     * Write the user's manual sync-offset correction (milliseconds). Called
+     * when the user changes it in the settings, and to restore the saved
+     * setting when a connection is ready.
+     *
+     * @param overrideServer false when this restores the saved setting
+     *   rather than the user changing it: a server's offset then stays in
+     *   force.
      */
-    fun setUserSyncOffsetMs(ms: Double) {
+    fun setUserSyncOffsetMs(ms: Double, overrideServer: Boolean = true) {
         userSyncOffsetMicros = (ms * 1000).toLong()
-        staticDelaySource = StaticDelaySource.USER
+        if (overrideServer) serverSyncOffsetMicros = null
     }
 
     /**
-     * Write a server-pushed sync-offset (from `client/sync_offset`).
-     * Goes into the same field as the user slider because both are
-     * semantically "corrections on top of the measured hardware latency".
+     * Write a server-pushed sync-offset (from `client/sync_offset`). It
+     * replaces the user's value, as the latest correction to when this
+     * device should play, until the user sets one or the next connection
+     * starts ([clearServerSyncOffset]).
      */
     fun setServerSyncOffsetMs(ms: Double) {
-        userSyncOffsetMicros = (ms * 1000).toLong()
-        staticDelaySource = StaticDelaySource.SERVER
+        serverSyncOffsetMicros = (ms * 1000).toLong()
+    }
+
+    /**
+     * Drop a server's sync offset: the user's applies again. Called when a
+     * connection starts, not from [reset], which also runs mid-connection.
+     */
+    fun clearServerSyncOffset() {
+        serverSyncOffsetMicros = null
     }
 
     /**
@@ -322,175 +284,55 @@ class SendspinTimeFilter {
         get() = convergenceTimeMs
 
     /**
-     * Filter stability score. Always 1.0 with the upstream-aligned model
-     * (fixed Q + adaptive forgetting); retained for binary compatibility
-     * with stats UI bindings that bundled this value.
-     */
-    val stability: Double
-        get() = 1.0
-
-    /**
      * Reset the filter to initial state.
      * Thread-safe: synchronized to prevent concurrent mutation.
      */
     fun reset() = synchronized(lock) {
         offset = 0.0
         drift = 0.0
-        p00 = Double.MAX_VALUE
-        p01 = 0.0
-        p10 = 0.0
-        p11 = 0.0
+        offsetCovariance = Double.POSITIVE_INFINITY
+        offsetDriftCovariance = 0.0
+        driftCovariance = 0.0
         lastUpdateTime = 0
         measurementCount = 0
-        baselineClientTime = 0
         useDrift = false
-        recentOffsetsIndex = 0
-        recentOffsetsCount = 0
-        rejectedCount = 0
         convergenceTimeMs = 0
         firstMeasurementTimeMs = 0
         hasLoggedConvergence = false
+        publish()
     }
 
     /**
-     * Whether the filter has frozen state that can be restored.
-     */
-    val isFrozen: Boolean
-        get() = frozenState != null
-
-    /**
-     * Capture a snapshot of the current sync state so [thaw] can restore it
-     * after a reconnect to the same server. No-op if the filter is not yet
-     * [isReady].
-     *
-     * @param serverName Display name of the currently-connected server (from server/hello).
-     * @param serverId   Stable identifier of the currently-connected server (from server/hello).
-     */
-    fun freeze(serverName: String?, serverId: String?) {
-        synchronized(lock) {
-            if (!isReady) return
-
-            frozenState = FrozenState(
-                offset = offset,
-                drift = drift,
-                p00 = p00,
-                p01 = p01,
-                p10 = p10,
-                p11 = p11,
-                measurementCount = measurementCount,
-                baselineClientTime = baselineClientTime,
-                lastUpdateTime = lastUpdateTime,
-                recentOffsets = recentOffsets.copyOf(),
-                recentOffsetsIndex = recentOffsetsIndex,
-                recentOffsetsCount = recentOffsetsCount,
-                serverName = serverName,
-                serverId = serverId
-            )
-        }
-    }
-
-    /**
-     * Restore a frozen sync state captured by [freeze] if and only if the
-     * provided identity matches the one captured at freeze-time. On
-     * identity mismatch the frozen snapshot is discarded.
-     *
-     * Call this after a reconnect handshake completes, before resuming time
-     * sync.
-     *
-     * @param serverName Display name of the just-handshook server.
-     * @param serverId   Stable identifier of the just-handshook server.
-     * @return true if state was restored, false if no frozen state existed
-     *         or the identity did not match.
-     */
-    fun thaw(serverName: String?, serverId: String?): Boolean {
-        synchronized(lock) {
-            val frozen = frozenState ?: return false
-
-            if (frozen.serverName != serverName || frozen.serverId != serverId) {
-                frozenState = null
-                return false
-            }
-
-            offset = frozen.offset
-            drift = frozen.drift
-
-            p00 = frozen.p00 * 100.0
-            p01 = frozen.p01 * 10.0
-            p10 = frozen.p10 * 10.0
-            p11 = frozen.p11 * 100.0
-
-            measurementCount = MIN_MEASUREMENTS
-            baselineClientTime = frozen.baselineClientTime
-            lastUpdateTime = frozen.lastUpdateTime
-
-            frozen.recentOffsets.copyInto(recentOffsets)
-            recentOffsetsIndex = frozen.recentOffsetsIndex
-            recentOffsetsCount = frozen.recentOffsetsCount
-            rejectedCount = 0
-            useDrift = false
-
-            hasLoggedConvergence = false
-            convergenceTimeMs = 0
-            firstMeasurementTimeMs = Platform.currentTimeMillis()
-
-            frozenState = null
-            return true
-        }
-    }
-
-    /**
-     * Discard frozen state and perform full reset.
-     * Call this when reconnection fails and we need to start fresh.
-     * Thread-safe: synchronized to prevent concurrent mutation.
-     */
-    fun resetAndDiscard() = synchronized(lock) {
-        frozenState = null
-        offset = 0.0
-        drift = 0.0
-        p00 = Double.MAX_VALUE
-        p01 = 0.0
-        p10 = 0.0
-        p11 = 0.0
-        lastUpdateTime = 0
-        measurementCount = 0
-        baselineClientTime = 0
-        useDrift = false
-        recentOffsetsIndex = 0
-        recentOffsetsCount = 0
-        rejectedCount = 0
-        convergenceTimeMs = 0
-        firstMeasurementTimeMs = 0
-        hasLoggedConvergence = false
-    }
-
-    /**
-     * Add a new time measurement to the filter.
-     *
-     * Includes outlier pre-rejection: measurements that deviate significantly from
-     * recent history are rejected before reaching the Kalman filter, protecting
-     * against cellular congestion spikes and handoff transients.
+     * Add a new time measurement to the filter: upstream's `update`.
      *
      * Thread-safe: synchronized to prevent concurrent mutation of filter state.
      *
      * @param measurementOffset The measured offset in microseconds
-     * @param maxError The maximum error (uncertainty) in microseconds
+     * @param maxError Half the round-trip delay in microseconds
      * @param clientTimeMicros The client timestamp when measurement was taken
-     * @param rtt Optional round-trip time in microseconds (ignored, kept for API compatibility)
-     * @return true if measurement was accepted, false if rejected as outlier
+     * @return false if the measurement was skipped, as upstream skips it: not
+     *   later than the last one, or with a [maxError] that is not positive
      */
     fun addMeasurement(
         measurementOffset: Long,
         maxError: Long,
-        clientTimeMicros: Long,
-        rtt: Long = 0L
+        clientTimeMicros: Long
     ): Boolean = synchronized(lock) {
-        if (measurementCount > 0 && clientTimeMicros <= lastUpdateTime) {
+        if (clientTimeMicros <= lastUpdateTime) {
+            // Skip non-monotonic timestamps (duplicates or out-of-order packets)
+            return false
+        }
+        if (maxError <= 0) {
+            // A zero max_error would collapse the measurement variance (and the
+            // forgetting cutoff) to zero, and a negative one is not a valid half-RTT
             return false
         }
 
-        val measurement = measurementOffset.toDouble()
-        val maxErrorD = maxError.toDouble().coerceAtLeast(1.0)
-        val updateStdDev = maxErrorD * MAX_ERROR_SCALE
+        val dt = (clientTimeMicros - lastUpdateTime).toDouble()
+        val dtSquared = dt * dt
+        lastUpdateTime = clientTimeMicros
+
+        val updateStdDev = maxError * MAX_ERROR_SCALE
         val measurementVariance = updateStdDev * updateStdDev
 
         if (measurementCount == 0) {
@@ -499,36 +341,23 @@ class SendspinTimeFilter {
 
         when (measurementCount) {
             0 -> {
-                offset = measurement
-                p00 = measurementVariance
-                lastUpdateTime = clientTimeMicros
-                baselineClientTime = clientTimeMicros
-                measurementCount = 1
-                recordAcceptedOffset(measurement)
+                // First measurement establishes the offset baseline
+                offset = measurementOffset.toDouble()
+                offsetCovariance = measurementVariance
+                drift = 0.0
             }
             1 -> {
-                val dt = (clientTimeMicros - lastUpdateTime).toDouble()
-                drift = ((measurement - offset) / dt).coerceIn(-MAX_DRIFT, MAX_DRIFT)
-                p11 = (p00 + measurementVariance) / (dt * dt)
-                offset = measurement
-                p00 = measurementVariance
-                lastUpdateTime = clientTimeMicros
-                measurementCount = 2
-                recordAcceptedOffset(measurement)
+                // Second measurement: initial drift from finite differences
+                drift = (measurementOffset - offset) / dt
+                offset = measurementOffset.toDouble()
+                driftCovariance = (offsetCovariance + measurementVariance) / dtSquared
+                offsetCovariance = measurementVariance
             }
-            else -> {
-                if (!shouldAcceptMeasurement(measurement, maxErrorD)) {
-                    rejectedCount++
-                    return false
-                }
-                rejectedCount = 0
-
-                kalmanUpdate(measurement, maxErrorD, clientTimeMicros)
-                recordAcceptedOffset(measurement)
-
-                checkConvergence()
-            }
+            else -> kalmanUpdate(measurementOffset, maxError, dt, dtSquared, measurementVariance)
         }
+        measurementCount++
+        publish()
+        checkConvergence()
         return true
     }
 
@@ -544,136 +373,94 @@ class SendspinTimeFilter {
         }
     }
 
-    /**
-     * Determine if a measurement should be accepted or rejected as an outlier.
-     *
-     * Uses robust statistics (median + IQR) to detect measurements that are
-     * far from the recent accepted history. This protects the Kalman filter
-     * from being pulled by cellular congestion spikes (200ms+ outliers).
-     *
-     * Force-accepts after 3 consecutive rejections to handle genuine step changes
-     * (e.g., network route change where ALL measurements shift).
-     */
-    private fun shouldAcceptMeasurement(measurement: Double, maxError: Double): Boolean {
-        // Accept during early warmup - not enough history for outlier detection
-        if (recentOffsetsCount < MIN_OUTLIER_MEASUREMENTS) return true
-
-        // Force-accept after consecutive rejections (genuine step change)
-        if (rejectedCount >= 3) return true
-
-        val count = minOf(recentOffsetsCount, OUTLIER_WINDOW_SIZE)
-        val sorted = DoubleArray(count)
-        for (i in 0 until count) {
-            sorted[i] = recentOffsets[(recentOffsetsIndex - count + i + OUTLIER_WINDOW_SIZE) % OUTLIER_WINDOW_SIZE]
-        }
-        sorted.sort()
-
-        val median = if (count % 2 == 0) {
-            (sorted[count / 2 - 1] + sorted[count / 2]) / 2.0
-        } else {
-            sorted[count / 2]
-        }
-
-        val q1 = sorted[count / 4]
-        val q3 = sorted[(count * 3) / 4]
-        val iqr = q3 - q1
-
-        // Threshold: at least RTT-sized window (maxError), or IQR-based
-        val threshold = maxOf(OUTLIER_IQR_MULTIPLIER * iqr, maxError)
-
-        return abs(measurement - median) <= threshold
-    }
-
-    /**
-     * Record an accepted offset measurement in the recent history window.
-     */
-    private fun recordAcceptedOffset(measurement: Double) {
-        recentOffsets[recentOffsetsIndex] = measurement
-        recentOffsetsIndex = (recentOffsetsIndex + 1) % OUTLIER_WINDOW_SIZE
-        if (recentOffsetsCount < OUTLIER_WINDOW_SIZE) recentOffsetsCount++
-    }
-
-    private fun kalmanUpdate(measurement: Double, maxError: Double, clientTimeMicros: Long) {
-        val dt = (clientTimeMicros - lastUpdateTime).toDouble()
-        if (dt <= 0) return
-        val dtSquared = dt * dt
-        val updateStdDev = maxError * MAX_ERROR_SCALE
-        val measurementVariance = updateStdDev * updateStdDev
-
+    private fun kalmanUpdate(
+        measurement: Long,
+        maxError: Long,
+        dt: Double,
+        dtSquared: Double,
+        measurementVariance: Double,
+    ) {
         // Predict: x = F * x, P = F * P * F^T + Q with F = [[1, dt], [0, 1]]
-        // and Q = diag(PROCESS_VARIANCE, DRIFT_PROCESS_VARIANCE) * dt.
-        val effectiveDrift = if (useDrift) drift else 0.0
-        val offsetPredicted = offset + effectiveDrift * dt
+        // and Q = diag(PROCESS_VARIANCE, DRIFT_PROCESS_VARIANCE) * dt
+        val offsetPredicted = offset + drift * dt
 
-        var p00New = p00 + 2 * p01 * dt + p11 * dtSquared + PROCESS_VARIANCE * dt
-        var p01New = p01 + p11 * dt
-        var p10New = p10 + p11 * dt
-        var p11New = p11 + DRIFT_PROCESS_VARIANCE * dt
+        val driftProcessVariance = dt * DRIFT_PROCESS_VARIANCE
+        var newDriftCovariance = driftCovariance + driftProcessVariance
 
-        val innovation = measurement - offsetPredicted
+        var newOffsetDriftCovariance = offsetDriftCovariance + driftCovariance * dt
 
-        // Adaptive forgetting: residuals exceeding FORGETTING_THRESHOLD * max_error
-        // indicate a step change (route flip, server clock jump, etc). Inflate the
-        // entire predicted covariance so the next gain step is large enough to
-        // adopt the new measurement quickly. Gated by measurement count so a
-        // handful of early outliers cannot wipe the model.
-        if (measurementCount >= MIN_SAMPLES_FOR_FORGETTING &&
-            abs(innovation) > FORGETTING_THRESHOLD * maxError
-        ) {
-            p00New *= FORGETTING_VARIANCE_FACTOR
-            p01New *= FORGETTING_VARIANCE_FACTOR
-            p10New *= FORGETTING_VARIANCE_FACTOR
-            p11New *= FORGETTING_VARIANCE_FACTOR
+        val offsetProcessVariance = dt * PROCESS_VARIANCE
+        var newOffsetCovariance = offsetCovariance + 2 * offsetDriftCovariance * dt +
+            driftCovariance * dtSquared + offsetProcessVariance
+
+        // Adaptive forgetting: a residual beyond FORGETTING_THRESHOLD * max_error
+        // is a step (route flip, server clock jump): inflate the predicted
+        // covariance so the gain adopts it quickly. Only once
+        // MIN_SAMPLES_FOR_FORGETTING measurements have built a history.
+        val residual = measurement - offsetPredicted
+        val maxResidualCutoff = maxError * FORGETTING_THRESHOLD
+
+        if (measurementCount >= MIN_SAMPLES_FOR_FORGETTING && abs(residual) > maxResidualCutoff) {
+            newDriftCovariance *= FORGETTING_VARIANCE_FACTOR
+            newOffsetDriftCovariance *= FORGETTING_VARIANCE_FACTOR
+            newOffsetCovariance *= FORGETTING_VARIANCE_FACTOR
         }
 
         // Update: K = P * H^T * S^-1, x = x + K * y, P = (I - K * H) * P
-        // with H = [1, 0] and S = P[0,0] + R.
-        val s = p00New + measurementVariance
-        if (s <= 0) return
+        // with H = [1, 0] and S = P[0,0] + R
+        val uncertainty = 1.0 / (newOffsetCovariance + measurementVariance)
 
-        val k0 = p00New / s
-        val k1 = p10New / s
+        val offsetGain = newOffsetCovariance * uncertainty
+        val driftGain = newOffsetDriftCovariance * uncertainty
 
-        offset = offsetPredicted + k0 * innovation
-        drift = (drift + k1 * innovation).coerceIn(-MAX_DRIFT, MAX_DRIFT)
+        offset = offsetPredicted + offsetGain * residual
+        drift += driftGain * residual
 
-        p00 = (1 - k0) * p00New
-        p01 = (1 - k0) * p01New
-        p10 = p10New - k1 * p00New
-        p11 = p11New - k1 * p01New
+        driftCovariance = newDriftCovariance - driftGain * newOffsetDriftCovariance
+        offsetDriftCovariance = newOffsetDriftCovariance - driftGain * newOffsetCovariance
+        offsetCovariance = newOffsetCovariance - offsetGain * newOffsetCovariance
 
-        useDrift = drift * drift > DRIFT_SIGNIFICANCE_THRESHOLD_SQUARED * p11
-
-        lastUpdateTime = clientTimeMicros
-        measurementCount++
-
-        if (measurementCount == MIN_MEASUREMENTS) {
-            Log.i(TAG, "Time sync ready: offset=${offset.toLong()}us, error=${errorMicros}us, " +
-                    "drift=${String.format("%.3f", driftPpm)}ppm (after $measurementCount measurements)")
-        }
+        // Only apply drift in the conversions once it is significant
+        useDrift = drift * drift > DRIFT_SIGNIFICANCE_THRESHOLD_SQUARED * driftCovariance
     }
 
     /**
-     * Convert a server timestamp into the client-clock domain. Includes
-     * the auto-measured output-latency and user/server sync-offset
-     * components so the result is the wall-clock instant at which the
-     * audio sink should render the corresponding samples.
+     * The spec's `compute_client_time`: the instant on the local monotonic
+     * clock at which the server clock reads [serverTimeMicros]. Clock mapping
+     * only, with no playout terms, so it is the one to measure with.
      *
-     * Offset-only — see the class docstring for why drift is not applied.
+     * Solves `server = client + offset + drift * (client - lastUpdate)` for
+     * the client time, as the reference does.
      *
      * Lock-free; safe to call from the audio thread.
      */
-    fun serverToClient(serverTimeMicros: Long): Long {
-        val baseResult = serverTimeMicros - offset.toLong()
-        return baseResult + autoMeasuredDelayMicros + userSyncOffsetMicros - outputDelayMicros
+    fun computeClientTime(serverTimeMicros: Long): Long {
+        val s = snapshot
+        val drift = s.effectiveDrift
+        return roundHalfAway((serverTimeMicros - s.offset + drift * s.lastUpdateTime) / (1.0 + drift))
     }
 
     /**
-     * Inverse of [serverToClient]. Offset-only — see the class docstring
-     * for why drift is not applied. Lock-free.
+     * When to play audio stamped [serverTimeMicros]: [computeClientTime] plus
+     * the user/server sync offset and minus the spec's output delay, so the
+     * result is the local instant at which the audio sink should render the
+     * corresponding samples.
+     */
+    fun serverToClient(serverTimeMicros: Long): Long =
+        computeClientTime(serverTimeMicros) + syncOffsetMicros - outputDelayMicros
+
+    /**
+     * Inverse of [serverToClient]: the reference's `compute_server_time`
+     * applied to the client time with the playout terms taken back out.
+     * Lock-free.
      */
     fun clientToServer(clientTimeMicros: Long): Long {
-        return clientTimeMicros + offset.toLong() - autoMeasuredDelayMicros - userSyncOffsetMicros +
-            outputDelayMicros
+        val s = snapshot
+        val clientTime = clientTimeMicros - syncOffsetMicros + outputDelayMicros
+        val offsetNow = s.offset + s.effectiveDrift * (clientTime - s.lastUpdateTime)
+        return clientTime + roundHalfAway(offsetNow)
     }
+
+    /** `std::round`: halfway cases away from zero ([roundToLong] takes them up). */
+    private fun roundHalfAway(x: Double): Long = if (x < 0) -(-x).roundToLong() else x.roundToLong()
 }

@@ -125,10 +125,7 @@ class ReceiverStore(context: Context) : TrustStore, PairingConfigStore {
             writeRecords(records.map { if (it.pskId == pskId) it.withUsed(true) else it })
     }
     @Synchronized override fun load() = PairingConfig(decode(data.getString("pairing")),
-        pairingPskEnabled = true, unpairedAccessEnabled = false,
-        dynamicPairingCodeEnabled = false, recordModePskId = "")
-    override fun setEnabled(enabled: Boolean): Boolean = enabled
-    override fun setRecordModePskId(pskId: String): Boolean = false
+        unpairedAccessEnabled = false, dynamicPairingCodeEnabled = false)
     @Synchronized override fun setUnpairedAccess(enabled: Boolean): Boolean = !enabled
     @Synchronized override fun rotatePairingPsk(newPsk: ByteArray, claimedPskIds: Set<String>): PairingConfigStore.RotateResult {
         if (newPsk.size != 32) return PairingConfigStore.RotateResult.Invalid

@@ -79,7 +79,7 @@ class MessageBuilderTest {
             MessageBuilder.buildPlayerState(50, false, true, 12.5)
         ).jsonObject
         val player = msg["payload"]!!.jsonObject["player"]!!.jsonObject
-        assertEquals(13, player["static_delay_ms"]?.jsonPrimitive?.int)
+        assertEquals(13, player["output_delay_ms"]?.jsonPrimitive?.int)
     }
 
     @Test
@@ -88,7 +88,7 @@ class MessageBuilderTest {
             MessageBuilder.buildPlayerState(50, false, available = true)
         ).jsonObject
         val player = msg["payload"]!!.jsonObject["player"]!!.jsonObject
-        assertEquals(0, player["static_delay_ms"]?.jsonPrimitive?.int)
+        assertEquals(0, player["output_delay_ms"]?.jsonPrimitive?.int)
     }
 
     @Test
@@ -98,12 +98,12 @@ class MessageBuilderTest {
         val negative = Json.parseToJsonElement(
             MessageBuilder.buildPlayerState(50, false, true, -120.0)
         ).jsonObject["payload"]!!.jsonObject["player"]!!.jsonObject
-        assertEquals(0, negative["static_delay_ms"]?.jsonPrimitive?.int)
+        assertEquals(0, negative["output_delay_ms"]?.jsonPrimitive?.int)
 
         val huge = Json.parseToJsonElement(
             MessageBuilder.buildPlayerState(50, false, true, 9999.0)
         ).jsonObject["payload"]!!.jsonObject["player"]!!.jsonObject
-        assertEquals(5000, huge["static_delay_ms"]?.jsonPrimitive?.int)
+        assertEquals(5000, huge["output_delay_ms"]?.jsonPrimitive?.int)
     }
 
     @Test
@@ -111,7 +111,7 @@ class MessageBuilderTest {
         val msg = Json.parseToJsonElement(MessageBuilder.buildPlayerState(50, false, available = true)).jsonObject
         val player = msg["payload"]!!.jsonObject["player"]!!.jsonObject
         val commands = player["supported_commands"]!!.jsonArray.map { it.jsonPrimitive.content }
-        assertEquals(listOf("set_static_delay"), commands)
+        assertEquals(listOf("volume", "mute", "set_output_delay"), commands)
     }
 
     @Test
@@ -172,31 +172,109 @@ class MessageBuilderTest {
         assertNull(controller["mute"])
     }
 
-    // --- buildStreamRequestFormat ---
-
     @Test
-    fun buildStreamRequestFormat_includesOnlyProvidedFields() {
-        val msg = Json.parseToJsonElement(
-            MessageBuilder.buildStreamRequestFormat(codec = "flac")
-        ).jsonObject
-        assertEquals("stream/request-format", msg["type"]?.jsonPrimitive?.content)
-        val player = msg["payload"]!!.jsonObject["player"]!!.jsonObject
-        assertEquals("flac", player["codec"]?.jsonPrimitive?.content)
-        assertNull(player["sample_rate"])
-        assertNull(player["channels"])
-        assertNull(player["bit_depth"])
+    fun buildCommand_seekCarriesPositionMs() {
+        val msg = Json.parseToJsonElement(MessageBuilder.buildCommand("seek", positionMs = 42_000)).jsonObject
+        val controller = msg["payload"]!!.jsonObject["controller"]!!.jsonObject
+        assertEquals("seek", controller["command"]?.jsonPrimitive?.content)
+        assertEquals(42_000L, controller["position_ms"]?.jsonPrimitive?.long)
+        assertNull(controller["offset_ms"])
     }
 
     @Test
-    fun buildStreamRequestFormat_allFields() {
-        val msg = Json.parseToJsonElement(
-            MessageBuilder.buildStreamRequestFormat("pcm", 48000, 2, 24)
-        ).jsonObject
-        val player = msg["payload"]!!.jsonObject["player"]!!.jsonObject
-        assertEquals("pcm", player["codec"]?.jsonPrimitive?.content)
-        assertEquals(48000, player["sample_rate"]?.jsonPrimitive?.int)
-        assertEquals(2, player["channels"]?.jsonPrimitive?.int)
-        assertEquals(24, player["bit_depth"]?.jsonPrimitive?.int)
+    fun buildCommand_seekRelativeCarriesSignedOffsetMs() {
+        val msg = Json.parseToJsonElement(MessageBuilder.buildCommand("seek_relative", offsetMs = -10_000)).jsonObject
+        val controller = msg["payload"]!!.jsonObject["controller"]!!.jsonObject
+        assertEquals("seek_relative", controller["command"]?.jsonPrimitive?.content)
+        assertEquals(-10_000L, controller["offset_ms"]?.jsonPrimitive?.long)
+        assertNull(controller["position_ms"])
+    }
+
+    // --- buildPlayerState: format preference and artwork ---
+
+    @Test
+    fun buildPlayerState_omitsFormatWhenThereIsNoOverriddenPreference() {
+        // "Absent means no overridden preference."
+        val player = Json.parseToJsonElement(
+            MessageBuilder.buildPlayerState(50, false, available = true)
+        ).jsonObject["payload"]!!.jsonObject["player"]!!.jsonObject
+        assertNull(player["format"])
+    }
+
+    @Test
+    fun buildPlayerState_reportsThePreferredFormatAsAWholeFormatObject() {
+        // roles/player/v1.md: `format` replaces stream/request-format. It is a
+        // complete supported_formats entry, never a partial one.
+        val player = Json.parseToJsonElement(
+            MessageBuilder.buildPlayerState(
+                50, false, available = true,
+                format = MessageBuilder.FormatEntry("flac", 48000, 2, 16),
+            )
+        ).jsonObject["payload"]!!.jsonObject["player"]!!.jsonObject
+        val format = player["format"]!!.jsonObject
+        assertEquals(setOf("codec", "sample_rate", "channels", "bit_depth"), format.keys)
+        assertEquals("flac", format["codec"]?.jsonPrimitive?.content)
+        assertEquals(48000, format["sample_rate"]?.jsonPrimitive?.int)
+        assertEquals(2, format["channels"]?.jsonPrimitive?.int)
+        assertEquals(16, format["bit_depth"]?.jsonPrimitive?.int)
+    }
+
+    @Test
+    fun buildPlayerState_omitsTheArtworkObjectUnlessTheRoleIsActive() {
+        val payload = Json.parseToJsonElement(
+            MessageBuilder.buildPlayerState(50, false, available = true)
+        ).jsonObject["payload"]!!.jsonObject
+        assertNull(payload["artwork"])
+    }
+
+    @Test
+    fun buildPlayerState_declaresAlbumAndArtistArtworkChannelsWithRc1KeyNames() {
+        // roles/artwork/v1.md: channels are configured here, not in
+        // client/hello, with `width`/`height` (not media_width/media_height).
+        val payload = Json.parseToJsonElement(
+            MessageBuilder.buildPlayerState(50, false, available = true, artworkRoleActive = true)
+        ).jsonObject["payload"]!!.jsonObject
+        val channels = payload["artwork"]!!.jsonObject["channels"]!!.jsonArray
+        assertEquals(2, channels.size)
+        val channel = channels[0].jsonObject
+        assertEquals(setOf("source", "format", "width", "height"), channel.keys)
+        assertEquals("album", channel["source"]?.jsonPrimitive?.content)
+        assertEquals("jpeg", channel["format"]?.jsonPrimitive?.content)
+        assertEquals(500, channel["width"]?.jsonPrimitive?.int)
+        assertEquals(500, channel["height"]?.jsonPrimitive?.int)
+        val artist = channels[1].jsonObject
+        assertEquals(setOf("source", "format", "width", "height"), artist.keys)
+        assertEquals("artist", artist["source"]?.jsonPrimitive?.content)
+        assertEquals("jpeg", artist["format"]?.jsonPrimitive?.content)
+        assertEquals(500, artist["width"]?.jsonPrimitive?.int)
+        assertEquals(500, artist["height"]?.jsonPrimitive?.int)
+    }
+
+    @Test
+    fun buildPlayerState_wholeMessageWithEveryRoleObject() {
+        // Byte for byte. aiosendspin 10.0.0 parses this text with no deviation
+        // reported by its player or artwork role.
+        assertEquals(
+            """{"type":"client/state","payload":{"available":true,"player":{"volume":80,""" +
+                """"muted":false,"output_delay_ms":120,"required_lead_time_ms":1500,""" +
+                """"min_buffer_ms":350,"supported_commands":["volume","mute","set_output_delay"],""" +
+                """"format":{"codec":"pcm","sample_rate":48000,"channels":2,"bit_depth":16}},""" +
+                """"artwork":{"channels":[{"source":"album","format":"jpeg","width":500,"height":500},""" +
+                """{"source":"artist","format":"jpeg","width":500,"height":500}]}}}""",
+            MessageBuilder.buildPlayerState(
+                80, false, available = true, outputDelayMs = 120.0,
+                format = MessageBuilder.FormatEntry("pcm", 48000, 2, 16),
+                artworkRoleActive = true,
+            ),
+        )
+    }
+
+    @Test
+    fun buildPlayerState_withNoActiveRolesCarriesOnlyAvailable() {
+        assertEquals(
+            """{"type":"client/state","payload":{"available":true}}""",
+            MessageBuilder.buildPlayerState(80, false, available = true, playerRoleActive = false),
+        )
     }
 
     // --- buildSupportedFormats ---
@@ -231,8 +309,8 @@ class MessageBuilderTest {
             preferredCodec = "pcm",
             isCodecSupported = { it == "pcm" }
         )
-        // Pin the dedup: pcm stereo + pcm mono = 2, not 4.
-        assertEquals(2, formats.size)
+        // Pin the dedup: pcm once, not twice.
+        assertEquals(1, formats.size)
         assertTrue(formats.all { it.codec == "pcm" })
     }
 
@@ -246,8 +324,8 @@ class MessageBuilderTest {
         )
         val codecsAdvertised = formats.map { it.codec }.toSet()
         assertEquals(setOf("pcm"), codecsAdvertised)
-        // Default supportedBitDepths = [16], so pcm stereo + pcm mono = 2.
-        assertEquals(2, formats.size)
+        // Default supportedBitDepths = [16], so pcm stereo only.
+        assertEquals(1, formats.size)
     }
 
     @Test
@@ -264,17 +342,15 @@ class MessageBuilderTest {
     }
 
     @Test
-    fun buildSupportedFormats_stereoAndMonoForEachCodec() {
+    fun buildSupportedFormats_stereoOnlyForEachCodec() {
         val formats = MessageBuilder.buildSupportedFormats(
             preferredCodec = "flac",
             isCodecSupported = { it in listOf("flac", "pcm") }
         )
-        // flac at 16-bit stereo + mono = 2
-        // pcm at 16-bit stereo + mono = 2 (default supportedBitDepths = [16])
-        // total = 4
-        assertEquals(4, formats.size)
-        val channelSet = formats.map { it.channels }.toSet()
-        assertEquals(setOf(2, 1), channelSet)
+        // flac at 16-bit stereo, pcm at 16-bit stereo: one channel count, as
+        // the player cannot switch between channel counts without a gap
+        assertEquals(2, formats.size)
+        assertEquals(setOf(2), formats.map { it.channels }.toSet())
     }
 
     @Test
@@ -284,15 +360,15 @@ class MessageBuilderTest {
             isCodecSupported = { it in listOf("flac", "pcm") },
             supportedBitDepths = listOf(16, 32)
         )
-        // flac: 16-bit only (stereo + mono) = 2
-        // pcm:  32-bit stereo/mono + 16-bit stereo/mono = 4 (higher depths first)
-        assertEquals(6, formats.size)
+        // flac: 16-bit only = 1
+        // pcm:  32-bit + 16-bit = 2 (higher depths first)
+        assertEquals(3, formats.size)
         assertEquals("flac", formats[0].codec)
         assertEquals(16, formats[0].bitDepth)
+        assertEquals("pcm", formats[1].codec)
+        assertEquals(32, formats[1].bitDepth)
         assertEquals("pcm", formats[2].codec)
-        assertEquals(32, formats[2].bitDepth)
-        assertEquals("pcm", formats[4].codec)
-        assertEquals(16, formats[4].bitDepth)
+        assertEquals(16, formats[2].bitDepth)
     }
 
     @Test
@@ -301,7 +377,7 @@ class MessageBuilderTest {
             preferredCodec = "pcm",
             isCodecSupported = { it == "pcm" }
         )
-        assertEquals(2, formats.size)
+        assertEquals(1, formats.size)
         assertTrue(formats.all { it.bitDepth == 16 })
     }
 
@@ -360,26 +436,8 @@ class MessageBuilderTest {
         assertEquals(6_720_000, MessageBuilder.calculateBufferCapacity(formats, 35))
     }
 
-    // --- buildClientHello field names ---
-
-    @Test
-    fun buildClientHello_usesV1FieldNames() {
-        val formats = listOf(
-            MessageBuilder.FormatEntry("pcm", 48000, 2, 16)
-        )
-        val text = MessageBuilder.buildClientHello(
-            clientId = "test-id",
-            deviceName = "Test Device",
-            bufferCapacity = 6_720_000,
-            manufacturer = "Test",
-            supportedFormats = formats
-        )
-        val payload = Json.parseToJsonElement(text).jsonObject["payload"]!!.jsonObject
-        assertNotNull("player@v1_support should be present", payload["player@v1_support"])
-        assertNotNull("artwork@v1_support should be present", payload["artwork@v1_support"])
-        assertNull("legacy player_support should not be present", payload["player_support"])
-        assertNull("legacy artwork_support should not be present", payload["artwork_support"])
-    }
+    // --- buildClientHello ---
+    // The message's shape is covered by ClientHelloFieldsTest.
 
     @Test
     fun buildClientHello_hasCorrectBufferCapacity() {
@@ -387,7 +445,6 @@ class MessageBuilderTest {
             MessageBuilder.FormatEntry("pcm", 48000, 2, 16)
         )
         val text = MessageBuilder.buildClientHello(
-            clientId = "test-id",
             deviceName = "Test Device",
             bufferCapacity = 6_720_000,
             manufacturer = "Test",

@@ -105,7 +105,7 @@ class SourceChecks(unittest.TestCase):
         self.assertNotIn('pair_web_player',connection)
         hello = (ROOT / 'third_party/sendspindroid/android/shared/src/commonMain/kotlin/com/sendspindroid/sendspin/protocol/message/MessageBuilder.kt').read_text()
         self.assertIn('put("product_name", "Mobile Application")', hello)
-        self.assertIn('put("manufacturer", manufacturer)', hello)
+        self.assertIn('put("manufacturer", manufacturer', hello)
 
     def test_manifest(self):
         value = builder.manifest(ROOT / "kiosk-satellite-plugin.json")
