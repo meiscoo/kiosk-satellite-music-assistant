@@ -11,10 +11,10 @@ import org.robolectric.annotation.Config
 @RunWith(RobolectricTestRunner::class) @Config(sdk = [30])
 class VolumeCapabilityHelloTest {
     private fun hello(software: String): JSONObject = JSONObject(MessageBuilder.buildClientHello(
-        clientId = null, deviceName = "Custom kiosk", bufferCapacity = 1024,
+        deviceName = "Custom kiosk", bufferCapacity = 1024,
         manufacturer = "Fixture", supportedFormats = listOf(MessageBuilder.FormatEntry("pcm", 48000, 2, 16)),
         lowMemoryMode = true, softwareVersion = software,
-        trustLevel = MessageBuilder.TRUST_USER, unpairedAccessEnabled = false
+        unpairedAccessEnabled = false, colorRole = false
     ))
     @Test fun realHelloCarriesConventionOnlyInDescriptiveSoftwareField() {
         val version = "Music Assistant Plugin 0.9.52-dev"

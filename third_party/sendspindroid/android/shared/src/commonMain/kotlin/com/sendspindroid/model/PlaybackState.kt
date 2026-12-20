@@ -10,6 +10,9 @@ data class PlaybackState(
     val artist: String? = null,
     val album: String? = null,
     val artworkUrl: String? = null,
+    val albumArtist: String? = null,
+    val year: Int? = null,
+    val track: Int? = null,
     val durationMs: Long = 0,
     val positionMs: Long = 0,
     val positionUpdatedAt: Long = 0,
@@ -35,13 +38,25 @@ data class PlaybackState(
 
     val interpolatedPositionMs: Long
         get() {
-            if (playbackState != PlaybackStateType.PLAYING || positionUpdatedAt == 0L) {
-                return positionMs
-            }
-            val elapsedMs = Platform.elapsedRealtimeMs() - positionUpdatedAt
-            return minOf(durationMs, positionMs + elapsedMs)
+            if (positionUpdatedAt == 0L) return positionMs
+            return trackPositionMs(
+                anchorPositionMs = positionMs,
+                elapsedMs = Platform.elapsedRealtimeMs() - positionUpdatedAt,
+                playbackSpeed = playbackSpeed,
+                durationMs = durationMs
+            )
         }
 
+    /**
+     * For the text fields null keeps the current value and "" clears it.
+     * Duration and position are taken as given: 0 means unknown, so a caller
+     * that wants to keep the current duration passes it. The position is
+     * stamped as received now.
+     *
+     * [albumArtist], [year] and [track] are taken as given too: null means the
+     * track has none. messaging.md, server/state: "Every message MUST carry
+     * the full state of each role object it includes."
+     */
     fun withMetadata(
         title: String?,
         artist: String?,
@@ -49,7 +64,10 @@ data class PlaybackState(
         artworkUrl: String?,
         durationMs: Long,
         positionMs: Long,
-        playbackSpeed: Int = this.playbackSpeed
+        playbackSpeed: Int = this.playbackSpeed,
+        albumArtist: String? = null,
+        year: Int? = null,
+        track: Int? = null
     ): PlaybackState = copy(
         title = when {
             title == null -> this.title
@@ -71,12 +89,14 @@ data class PlaybackState(
             artworkUrl.isEmpty() -> null
             else -> artworkUrl
         },
-        durationMs = if (durationMs > 0) durationMs else this.durationMs,
+        albumArtist = albumArtist?.ifEmpty { null },
+        year = year,
+        track = track,
+        durationMs = durationMs,
         positionMs = positionMs,
-        // Only stamp positionUpdatedAt when position is non-zero. When positionMs is 0
-        // (e.g., initial metadata for a new track before audio starts), keep existing
-        // timestamp so interpolatedPositionMs doesn't phantom-count up from zero.
-        positionUpdatedAt = if (positionMs > 0) Platform.elapsedRealtimeMs() else this.positionUpdatedAt,
+        // Stamped for every position, zero included. Keeping the old stamp for
+        // a new track's 0 made the display count on from the previous track.
+        positionUpdatedAt = Platform.elapsedRealtimeMs(),
         playbackSpeed = playbackSpeed
     )
 
@@ -85,11 +105,22 @@ data class PlaybackState(
         artist = null,
         album = null,
         artworkUrl = null,
+        albumArtist = null,
+        year = null,
+        track = null,
         durationMs = 0,
         positionMs = 0,
         positionUpdatedAt = 0,
         playbackSpeed = 1000
     )
+
+    /**
+     * The state once a connection has ended. Everything the server supplied is
+     * gone; the volume is the device's own and outlives the connection. Every
+     * session-extras broadcast resends it, so resetting it to the default would
+     * put the Device Volume slider at 100% while a reconnect is under way.
+     */
+    fun withConnectionEnded(): PlaybackState = PlaybackState(volume = volume)
 
     fun withGroupUpdate(
         groupId: String?,
@@ -100,6 +131,17 @@ data class PlaybackState(
         groupName = groupName,
         playbackState = playbackState
     )
+}
+
+/**
+ * Current track position per the spec's "Calculating current track position":
+ * the reported position plus the time since it was reported, scaled by
+ * playback_speed (1000 = normal, 0 = paused). Capped at the duration when it
+ * is known (non-zero).
+ */
+fun trackPositionMs(anchorPositionMs: Long, elapsedMs: Long, playbackSpeed: Int, durationMs: Long): Long {
+    val calculated = anchorPositionMs + elapsedMs * playbackSpeed / 1000
+    return if (durationMs != 0L) calculated.coerceIn(0L, durationMs) else calculated.coerceAtLeast(0L)
 }
 
 enum class PlaybackStateType {

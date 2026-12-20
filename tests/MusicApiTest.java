@@ -10,6 +10,7 @@ import org.json.*;
 public final class MusicApiTest {
     static int checks;
     static final List<String> calls = new ArrayList<>();
+    static volatile String lastAuthorization, lastCookie;
     static final Map<String, JSONObject> players = new HashMap<>(), queues = new HashMap<>();
     static boolean denyControl,changeServer;static int infoReads;
     static void check(boolean value) { checks++; if (!value) throw new AssertionError("API check " + checks + ": " + calls); }
@@ -50,6 +51,7 @@ public final class MusicApiTest {
                 while ((n = exchange.getRequestBody().read(part)) != -1) buffer.write(part, 0, n);
                 JSONObject request = new JSONObject(new String(buffer.toByteArray(), StandardCharsets.UTF_8));
                 String cmd = request.getString("command"); calls.add(cmd);
+                lastAuthorization = exchange.getRequestHeaders().getFirst("Authorization"); lastCookie = exchange.getRequestHeaders().getFirst("Cookie");
                 JSONObject a = request.getJSONObject("args"); Object response;
                 if (cmd.equals("players/get")) response = players.get(a.getString("player_id"));
                 else if (cmd.equals("players/all")) response = new JSONArray(players.values());
@@ -133,6 +135,14 @@ public final class MusicApiTest {
             players.get("echo").put("enabled", true).put("type", "protocol");
             check(!api.snapshot(session).players.get("echo").visible);
             System.out.println("PASS: " + checks + " real MusicApi loopback HTTP checks (no HA/MA access)");
+            // Standalone server sessions authenticate with a bearer header and send no Ingress cookie.
+            reset(); lastAuthorization = null; lastCookie = null;
+            IngressAccess.Session ingress = new IngressAccess.Session(new URI("http://127.0.0.1:" + server.getAddress().getPort() + "/"));
+            api.snapshot(ingress); check("test-only".equals(lastCookie) && lastAuthorization == null);
+            IngressAccess.Session bearer = new IngressAccess.Session(new URI("http://127.0.0.1:" + server.getAddress().getPort() + "/"), "Authorization", "Bearer standalone-test-token");
+            reset(); lastAuthorization = null; lastCookie = null;
+            check(api.snapshot(bearer).players.containsKey("echo"));
+            check("Bearer standalone-test-token".equals(lastAuthorization) && lastCookie == null);
         } finally { server.stop(0); }
     }
 }

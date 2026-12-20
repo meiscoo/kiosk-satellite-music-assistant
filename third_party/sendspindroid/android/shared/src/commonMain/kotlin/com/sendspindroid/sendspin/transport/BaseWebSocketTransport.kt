@@ -74,7 +74,7 @@ abstract class BaseWebSocketTransport(
 
     private sealed class OutgoingMessage {
         data class Text(val text: String) : OutgoingMessage()
-        data class Binary(val bytes: ByteArray) : OutgoingMessage()
+        class Binary(val bytes: ByteArray, val beforeWrite: (() -> Unit)? = null) : OutgoingMessage()
     }
 
     // ------------------------------------------------------------------
@@ -177,7 +177,10 @@ abstract class BaseWebSocketTransport(
                             for (msg in sendChannel) {
                                 when (msg) {
                                     is OutgoingMessage.Text -> send(Frame.Text(msg.text))
-                                    is OutgoingMessage.Binary -> send(Frame.Binary(true, msg.bytes))
+                                    is OutgoingMessage.Binary -> {
+                                        msg.beforeWrite?.invoke()
+                                        send(Frame.Binary(true, msg.bytes))
+                                    }
                                 }
                             }
                         } catch (_: ClosedSendChannelException) {
@@ -201,7 +204,6 @@ abstract class BaseWebSocketTransport(
                                     // String and the bytes cannot disagree.
                                     val raw = frame.data
                                     val txt = raw.decodeToString()
-                                    Log.i(tag, "[cmd-trace] T0 wire-text len=${txt.length}")
                                     listener?.onMessage(txt, raw)
                                 }
                                 is Frame.Binary -> listener?.onMessage(frame.readBytes())
@@ -226,16 +228,16 @@ abstract class BaseWebSocketTransport(
                     val code = reason?.code?.toInt() ?: 1000
                     val msg = reason?.message ?: ""
                     Log.d(tag, "WebSocket closed: $code $msg")
-                    _state.store(TransportState.Closed)
-                    listener?.onClosed(code, msg)
+                    reportClosed(code, msg)
                 }
             } catch (e: CancellationException) {
                 // Intentional close via destroy()/close()
                 Log.d(tag, "WebSocket cancelled")
             } catch (e: Exception) {
                 Log.e(tag, "WebSocket failure: ${e.message}")
-                _state.store(TransportState.Failed)
-                listener?.onFailure(e, isRecoverableError(e))
+                if (endConnection(TransportState.Failed)) {
+                    listener?.onFailure(e, isRecoverableError(e))
+                }
             } finally {
                 sendChannel.close()
                 outgoingChannel = null
@@ -261,11 +263,33 @@ abstract class BaseWebSocketTransport(
         return channel.trySend(OutgoingMessage.Binary(bytes)).isSuccess
     }
 
+    override fun send(bytes: ByteArray, beforeWrite: () -> Unit): Boolean {
+        if (!isConnected) {
+            Log.w(tag, "Cannot send bytes: not connected (state=$state)")
+            return false
+        }
+        val channel = outgoingChannel ?: return false
+        return channel.trySend(OutgoingMessage.Binary(bytes, beforeWrite)).isSuccess
+    }
+
     override fun close(code: Int, reason: String) {
         Log.d(tag, "Closing WebSocket: code=$code reason=$reason")
         outgoingChannel?.close()
         connectionJob?.cancel()
         connectionJob = null
+        reportClosed(code, reason)
+    }
+
+    /**
+     * Leave the live state for [terminal]. True for the first caller only, so
+     * a local close racing a remote close or a failure is reported once.
+     */
+    private fun endConnection(terminal: TransportState): Boolean =
+        _state.compareAndSet(TransportState.Connected, terminal) ||
+            _state.compareAndSet(TransportState.Connecting, terminal)
+
+    private fun reportClosed(code: Int, reason: String) {
+        if (endConnection(TransportState.Closed)) listener?.onClosed(code, reason)
     }
 
     /**
@@ -278,18 +302,20 @@ abstract class BaseWebSocketTransport(
      * Bounded: a wedged socket must not hold the close open indefinitely, and a
      * goodbye is best-effort by nature.
      */
-    override fun closeAfterFlush(code: Int, reason: String) {
+    override fun closeAfterFlush(code: Int, reason: String, onFlushed: () -> Unit) {
         Log.d(tag, "Closing WebSocket after flush: code=$code reason=$reason")
         val sender = senderJob
         outgoingChannel?.close()
         if (sender == null) {
             close(code, reason)
+            onFlushed()
             return
         }
         scope.launch {
             val drained = withTimeoutOrNull(FLUSH_TIMEOUT_MS) { sender.join() } != null
             if (!drained) Log.w(tag, "Outgoing queue did not drain in ${FLUSH_TIMEOUT_MS}ms")
             close(code, reason)
+            onFlushed()
         }
     }
 

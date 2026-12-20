@@ -9,7 +9,11 @@ manifest. Its receiver is independent of Kiosk's built-in player.
 - `host.control` supports explicit volume control and temporary playback-related
   behaviour. It does not authorise silent changes to saved Kiosk preferences.
 
-Ingress sessions are kept in memory. Receiver credentials use an encrypted,
+Ingress sessions are kept in memory. The optional standalone server token is a
+Kiosk `secret` setting: masked by Kiosk, held in memory by the plugin, sent only
+as a bearer header to the configured server, and never rendered, logged or
+included in diagnostics. Plain HTTP is accepted for it only on private-network
+addresses. Receiver credentials use an encrypted,
 server-bound store. Certificate verification, encrypted transport, account
 permissions and server identity checks must not be disabled to fix a connection.
 Local playback, group volume, library writes and EQ have separate fresh checks.

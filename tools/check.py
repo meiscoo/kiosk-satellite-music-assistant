@@ -39,7 +39,7 @@ class SourceChecks(unittest.TestCase):
         self.assertIn('settings.cancel',remote)
         self.assertIn('new CancellationException()',remote)
         loader=(SOURCE / 'ArtworkLoader.java').read_text()
-        self.assertIn('if(!external)connection.setRequestProperty("Cookie", session.cookie)',loader)
+        self.assertIn('if(!external)connection.setRequestProperty(session.authHeader, session.authValue)',loader)
         self.assertIn('setInstanceFollowRedirects(false)',loader)
         display=(SOURCE / 'MusicApi.java').read_text().split('void annotateDisplayVolume(',1)[1].split('/** Only the exact',1)[0]
         self.assertNotIn('mutate(',display)
@@ -105,12 +105,16 @@ class SourceChecks(unittest.TestCase):
         self.assertNotIn('pair_web_player',connection)
         hello = (ROOT / 'third_party/sendspindroid/android/shared/src/commonMain/kotlin/com/sendspindroid/sendspin/protocol/message/MessageBuilder.kt').read_text()
         self.assertIn('put("product_name", "Mobile Application")', hello)
-        self.assertIn('put("manufacturer", manufacturer)', hello)
+        self.assertIn('put("manufacturer", manufacturer', hello)
 
     def test_manifest(self):
         value = builder.manifest(ROOT / "kiosk-satellite-plugin.json")
         self.assertIn("host.control", value["capabilities"])
-        self.assertNotIn("secret", [item["type"] for item in value["settings"]])
+        # The only credential setting is the optional standalone server token, declared as a masked secret.
+        self.assertEqual(["serverToken"], [item["key"] for item in value["settings"] if item["type"] == "secret"])
+        token = next(item for item in value["settings"] if item["key"] == "serverToken")
+        self.assertEqual("", token["default"])
+        self.assertEqual({"key": "serverUrl", "notEmpty": True}, token["visibleWhen"])
         group = next(item for item in value["settings"] if item["key"] == "hardwareGroupVolume")
         self.assertEqual("boolean", group["type"])
         self.assertIs(False, group["default"])
@@ -147,8 +151,16 @@ class SourceChecks(unittest.TestCase):
 
     def test_no_privileged_features(self):
         code = "\n".join(file.read_text() for file in SOURCE.glob("*.java"))
-        for forbidden in ["setSSLSocketFactory", "setHostnameVerifier", "CookieManager", "CookieHandler", "SharedPreferences", "getDeclaredField", "auth/long_lived_access_token", "Bearer ", "host.log(", "System.out", "printStackTrace"]:
+        for forbidden in ["setSSLSocketFactory", "setHostnameVerifier", "CookieManager", "CookieHandler", "SharedPreferences", "getDeclaredField", "auth/long_lived_access_token", "host.log(", "System.out", "printStackTrace"]:
             self.assertNotIn(forbidden, code)
+        # A bearer header is built in exactly one place: the opt-in standalone server session.
+        bearer = [file.name for file in SOURCE.glob("*.java") if "Bearer " in file.read_text()]
+        self.assertEqual(["IngressAccess.java"], bearer)
+        access = (SOURCE / "IngressAccess.java").read_text()
+        self.assertEqual(1, access.count('"Bearer " + server.token'))
+        standalone = (SOURCE / "StandaloneServer.java").read_text()
+        self.assertIn('"http".equals(scheme) && !privateHost(host)', standalone)
+        self.assertIn("// Credential: memory only; never render, persist, or log this field.", standalone)
         self.assertIn("setInstanceFollowRedirects(false)", code)
         self.assertIn("MAX_RESPONSE", code)
         self.assertIn("IngressPolicy.command(command)", code)
@@ -542,9 +554,10 @@ if __name__ == "__main__":
         cache = ROOT / "build"
         cache.mkdir(exist_ok=True)
         with tempfile.TemporaryDirectory(prefix="policy-tests-", dir=cache) as folder:
-            subprocess.run(["javac", "--release", "8", "-d", folder, str(SOURCE / "IngressPolicy.java"), str(SOURCE / "TouchLayout.java"), str(SOURCE / "PlayerPolicy.java"), str(SOURCE / "DiscoveryPolicy.java"), str(ROOT / "tests/IngressPolicyTest.java"), str(ROOT / "tests/PlayerPolicyTest.java"), str(ROOT / "tests/DiscoveryPolicyTest.java")], check=True)
+            subprocess.run(["javac", "--release", "8", "-d", folder, str(SOURCE / "IngressPolicy.java"), str(SOURCE / "TouchLayout.java"), str(SOURCE / "PlayerPolicy.java"), str(SOURCE / "DiscoveryPolicy.java"), str(SOURCE / "StandaloneServer.java"), str(ROOT / "tests/StandaloneServerTest.java"), str(ROOT / "tests/IngressPolicyTest.java"), str(ROOT / "tests/PlayerPolicyTest.java"), str(ROOT / "tests/DiscoveryPolicyTest.java")], check=True)
             subprocess.run(["java", "-cp", folder, "IngressPolicyTest"], check=True)
             subprocess.run(["java", "-cp", folder, "PlayerPolicyTest"], check=True)
+            subprocess.run(["java", "-cp", folder, "net.markandrew.kiosk.music.StandaloneServerTest"], check=True)
             subprocess.run(["javac", "--release", "8", "-d", folder, str(SOURCE / "OwnReceiverPolicy.java"), str(ROOT / "tests/OwnReceiverPolicyTest.java")], check=True)
             subprocess.run(["java", "-cp", folder, "net.markandrew.kiosk.music.OwnReceiverPolicyTest"], check=True)
             subprocess.run(["java", "-cp", folder, "net.markandrew.kiosk.music.DiscoveryPolicyTest"], check=True)
@@ -579,6 +592,8 @@ if __name__ == "__main__":
             subprocess.run(["java","-cp",folder,"net.markandrew.kiosk.music.PlaybackIntegrationPolicyTest"],check=True)
             subprocess.run(["javac","--release","8","-cp",folder,"-d",folder,str(SOURCE/"IngressAccess.java"),str(ROOT/"tests/IngressAccessTest.java")],check=True)
             subprocess.run(["java","-cp",folder,"net.markandrew.kiosk.music.IngressAccessTest"],check=True)
+            subprocess.run(["javac","--release","8","-cp",folder,"-d",folder,str(ROOT/"tests/StandaloneAccessTest.java")],check=True)
+            subprocess.run(["java","-cp",folder,"net.markandrew.kiosk.music.StandaloneAccessTest"],check=True)
             controller_folder.mkdir()
             subprocess.run(["javac", "--release", "8", "-cp", folder, "-d", str(controller_folder),
                 *[str(p) for p in (ROOT / "tests/controller-stub").rglob("*.java")],

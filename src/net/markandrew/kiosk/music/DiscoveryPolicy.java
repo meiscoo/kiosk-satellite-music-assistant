@@ -87,6 +87,13 @@ final class DiscoveryPolicy {
         }
         return Collections.unmodifiableList(result);
     }
+    /** The standalone server first, then any HA app panels. */
+    static List<Choice> withStandalone(StandaloneServer.Config standalone, List<Choice> panels) {
+        List<Choice> result = new ArrayList<>();
+        if (standalone != null) result.add(new Choice(StandaloneServer.SLUG, standalone.label));
+        for (Choice panel : panels) if (!StandaloneServer.SLUG.equals(panel.id)) result.add(panel);
+        return Collections.unmodifiableList(result);
+    }
     static List<Choice> serverNames(List<Choice> choices){
         List<Choice> names=new ArrayList<>(),result=new ArrayList<>();
         for(Choice c:choices){String suffix=" · "+c.id;names.add(new Choice(c.id,c.label.endsWith(suffix)?c.label.substring(0,c.label.length()-suffix.length()):c.label));}
